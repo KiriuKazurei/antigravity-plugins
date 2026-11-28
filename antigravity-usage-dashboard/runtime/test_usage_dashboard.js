@@ -618,6 +618,13 @@ async function runAsyncRpcTests() {
     '33333333-3333-4333-8333-333333333333',
     'must extract cascadeId from StreamCascadeReactiveUpdates WebSocket frame'
   );
+
+  // 13. Test clampPosition for draggable top handle (bottom-anchored)
+  assert.strictEqual(typeof hooks.clampPosition, 'function', 'clampPosition must be exposed');
+  assert.deepStrictEqual({ ...hooks.clampPosition(-50, -20, 210, 250, 1280, 800) }, { left: 6, bottom: 6 });
+  assert.deepStrictEqual({ ...hooks.clampPosition(2000, 1500, 210, 250, 1280, 800) }, { left: 1064, bottom: 544 });
+  assert.deepStrictEqual({ ...hooks.clampPosition(300.4, 180.6, 210, 250, 1280, 800) }, { left: 300, bottom: 181 });
+  assert.strictEqual(hooks.state.prefs.customPos, null, 'default customPos must be null');
 }
 
 let asyncTestsDone = false;

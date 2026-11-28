@@ -46,6 +46,15 @@
               typeof parsed.customHeight === 'number' && Number.isFinite(parsed.customHeight)
                 ? parsed.customHeight
                 : null,
+            customPos:
+              parsed.customPos &&
+              typeof parsed.customPos === 'object' &&
+              typeof parsed.customPos.left === 'number' &&
+              Number.isFinite(parsed.customPos.left) &&
+              typeof parsed.customPos.bottom === 'number' &&
+              Number.isFinite(parsed.customPos.bottom)
+                ? { left: Math.round(parsed.customPos.left), bottom: Math.round(parsed.customPos.bottom) }
+                : null,
           };
         }
       }
@@ -56,6 +65,7 @@
       hiddenPools: [],
       hiddenModels: [],
       customHeight: null,
+      customPos: null,
     };
   }
 
@@ -1076,6 +1086,8 @@
       bottom,
       safeMaxHeight,
       settingsText: bestText,
+      viewportW: w.innerWidth || 1280,
+      viewportH: innerH,
     };
   }
 
@@ -1781,6 +1793,7 @@
   let styleEl = null;
   let lastGeometry = { visible: false };
   let isResizing = false;
+  let isDragging = false;
 
   const CSS_TEXT = `
     :host {
@@ -1796,6 +1809,7 @@
       box-sizing: border-box;
     }
     .card {
+      position: relative;
       pointer-events: auto;
       width: 100%;
       display: flex;
@@ -1838,16 +1852,20 @@
       --agy-accent: #10b981;
     }
     .resize-handle {
-      height: 6px;
-      width: 100%;
+      position: absolute;
+      top: 0;
+      left: 0;
+      right: 0;
+      height: 4px;
       cursor: ns-resize;
-      display: flex;
-      align-items: center;
-      justify-content: center;
-      flex-shrink: 0;
+      z-index: 2;
     }
     .resize-handle::after {
       content: "";
+      position: absolute;
+      top: 1px;
+      left: 50%;
+      transform: translateX(-50%);
       width: 28px;
       height: 2px;
       border-radius: 999px;
@@ -1856,14 +1874,67 @@
     }
     .resize-handle:hover::after,
     .resize-handle.dragging::after {
-      background: var(--agy-muted);
+      background: var(--agy-accent);
+    }
+    .drag-handle {
+      position: relative;
+      height: 14px;
+      width: 100%;
+      cursor: grab;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      flex-shrink: 0;
+      user-select: none;
+      color: var(--agy-muted);
+      transition: background 0.15s ease, color 0.15s ease;
+    }
+    .drag-handle:hover {
+      background: var(--agy-hover);
+      color: var(--agy-fg);
+    }
+    .drag-handle.dragging {
+      cursor: grabbing;
+      background: var(--agy-hover);
+      color: var(--agy-accent);
+    }
+    .drag-grip {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      opacity: 0.65;
+      pointer-events: none;
+    }
+    .drag-handle:hover .drag-grip,
+    .drag-handle.dragging .drag-grip {
+      opacity: 1;
+    }
+    .dock-reset-btn {
+      position: absolute;
+      right: 6px;
+      top: 50%;
+      transform: translateY(-50%);
+      appearance: none;
+      border: none;
+      background: transparent;
+      color: var(--agy-muted);
+      font-size: 9.5px;
+      line-height: 1;
+      padding: 1px 4px;
+      border-radius: 4px;
+      cursor: pointer;
+      font-family: inherit;
+    }
+    .dock-reset-btn:hover {
+      background: var(--agy-pill-bg);
+      color: var(--agy-fg);
     }
     .header {
       display: flex;
       align-items: center;
       justify-content: space-between;
       gap: 6px;
-      padding: 4px 9px 6px;
+      padding: 2px 9px 6px;
       cursor: pointer;
       user-select: none;
       flex-shrink: 0;
@@ -2282,6 +2353,29 @@
       svg.appendChild(p);
       return svg;
     }
+    if (type === 'grip') {
+      svg.setAttribute('width', '20');
+      svg.setAttribute('height', '8');
+      svg.setAttribute('viewBox', '0 0 20 8');
+      svg.setAttribute('fill', 'currentColor');
+      svg.setAttribute('stroke', 'none');
+      const pts = [
+        [4, 2.2],
+        [10, 2.2],
+        [16, 2.2],
+        [4, 5.8],
+        [10, 5.8],
+        [16, 5.8],
+      ];
+      for (const [cx, cy] of pts) {
+        const dot = document.createElementNS('http://www.w3.org/2000/svg', 'circle');
+        dot.setAttribute('cx', String(cx));
+        dot.setAttribute('cy', String(cy));
+        dot.setAttribute('r', '1.15');
+        svg.appendChild(dot);
+      }
+      return svg;
+    }
     const path = document.createElementNS('http://www.w3.org/2000/svg', 'path');
     if (type === 'refresh') {
       path.setAttribute('d', 'M21 12a9 9 0 1 1-2.64-6.36M21 3v6h-6');
@@ -2313,6 +2407,89 @@
     return Math.round(Math.max(MIN_CARD_HEIGHT, Math.min(safeMax, target)));
   }
 
+  function clampPosition(left, bottom, cardWidth, cardHeight, viewportW, viewportH) {
+    const margin = 6;
+    const vw = typeof viewportW === 'number' && viewportW > 0 ? viewportW : window.innerWidth || 1280;
+    const vh = typeof viewportH === 'number' && viewportH > 0 ? viewportH : window.innerHeight || 800;
+    const cw = typeof cardWidth === 'number' && cardWidth > 0 ? cardWidth : 200;
+    const ch = typeof cardHeight === 'number' && cardHeight > 0 ? cardHeight : 44;
+    const maxLeft = Math.max(margin, vw - cw - margin);
+    const maxBottom = Math.max(margin, vh - ch - margin);
+    const leftNum = typeof left === 'number' && Number.isFinite(left) ? left : margin;
+    const bottomNum = typeof bottom === 'number' && Number.isFinite(bottom) ? bottom : margin;
+    return {
+      left: Math.round(Math.max(margin, Math.min(maxLeft, leftNum))),
+      bottom: Math.round(Math.max(margin, Math.min(maxBottom, bottomNum))),
+    };
+  }
+
+  function attachMoveDrag(handleEl) {
+    handleEl.addEventListener('mousedown', (e) => {
+      if (e.button !== 0) return;
+      if (e.target && e.target.closest && e.target.closest('.dock-reset-btn')) return;
+      e.preventDefault();
+      e.stopPropagation();
+
+      const rect = hostEl.getBoundingClientRect();
+      const startX = e.clientX;
+      const startY = e.clientY;
+      const startLeft = rect.left;
+      const startBottom = (window.innerHeight || 800) - rect.bottom;
+      const cardW = rect.width || (lastGeometry && lastGeometry.width) || 200;
+      const cardH = rect.height || (cardEl ? cardEl.getBoundingClientRect().height : 44) || 44;
+      let moved = false;
+
+      isDragging = true;
+      handleEl.classList.add('dragging');
+
+      const onMove = (ev) => {
+        const dx = ev.clientX - startX;
+        const dy = ev.clientY - startY;
+        if (!moved && Math.abs(dx) < 2 && Math.abs(dy) < 2) {
+          return;
+        }
+        moved = true;
+        const clamped = clampPosition(
+          startLeft + dx,
+          startBottom - dy,
+          cardW,
+          cardH,
+          window.innerWidth,
+          window.innerHeight
+        );
+        state.prefs.customPos = clamped;
+        hostEl.style.left = `${clamped.left}px`;
+        hostEl.style.bottom = `${clamped.bottom}px`;
+        hostEl.style.top = '';
+      };
+
+      const onUp = () => {
+        isDragging = false;
+        handleEl.classList.remove('dragging');
+        window.removeEventListener('mousemove', onMove);
+        window.removeEventListener('mouseup', onUp);
+        if (moved) {
+          savePrefs(state.prefs);
+          render();
+        }
+      };
+
+      window.addEventListener('mousemove', onMove);
+      window.addEventListener('mouseup', onUp);
+    });
+
+    handleEl.addEventListener('dblclick', (e) => {
+      if (e.target && e.target.closest && e.target.closest('.dock-reset-btn')) return;
+      e.preventDefault();
+      e.stopPropagation();
+      if (state.prefs.customPos) {
+        state.prefs.customPos = null;
+        savePrefs(state.prefs);
+        render();
+      }
+    });
+  }
+
   function attachResizeDrag(handleEl, geom) {
     handleEl.addEventListener('mousedown', (e) => {
       if (e.button !== 0) return;
@@ -2322,7 +2499,11 @@
       handleEl.classList.add('dragging');
       const startY = e.clientY;
       const startHeight = cardEl.getBoundingClientRect().height || computeEffectiveHeight(geom);
-      const safeMax = geom.safeMaxHeight || 360;
+      const hasCustomPos = Boolean(state.prefs.customPos);
+      const curBottom = hasCustomPos ? state.prefs.customPos.bottom : geom.bottom || 44;
+      const safeMax = hasCustomPos
+        ? Math.max(MIN_CARD_HEIGHT, (window.innerHeight || 800) - curBottom - 6)
+        : geom.safeMaxHeight || 360;
 
       const onMove = (ev) => {
         const dy = startY - ev.clientY;
@@ -2704,7 +2885,7 @@
   let lastRenderedViewKey = '';
 
   function render() {
-    if (isResizing || !ensureDomMounted()) return;
+    if (isResizing || isDragging || !ensureDomMounted()) return;
 
     const geom = lastGeometry;
     if (!geom || !geom.visible) {
@@ -2721,9 +2902,7 @@
     lastRenderedViewKey = viewKey;
 
     hostEl.style.display = 'block';
-    hostEl.style.left = `${geom.left}px`;
     hostEl.style.width = `${geom.width}px`;
-    hostEl.style.bottom = `${geom.bottom}px`;
 
     state.isDark = detectThemeIsDark();
     state.isZh = detectIsZh(geom.settingsText);
@@ -2732,13 +2911,36 @@
     cardEl.className = `card ${state.isDark ? 'dark' : 'light'}`;
     cardEl.textContent = '';
 
+    const hasCustomPos = Boolean(state.prefs.customPos);
+    const effH = state.prefs.collapsed ? 48 : computeEffectiveHeight(geom);
+
     if (state.prefs.collapsed) {
       cardEl.style.height = 'auto';
       cardEl.style.maxHeight = 'none';
     } else {
-      const effH = computeEffectiveHeight(geom);
+      const maxH = hasCustomPos
+        ? Math.max(MIN_CARD_HEIGHT, (window.innerHeight || 800) - 12)
+        : geom.safeMaxHeight;
       cardEl.style.height = `${effH}px`;
-      cardEl.style.maxHeight = `${geom.safeMaxHeight}px`;
+      cardEl.style.maxHeight = `${maxH}px`;
+    }
+
+    if (hasCustomPos) {
+      const clamped = clampPosition(
+        state.prefs.customPos.left,
+        state.prefs.customPos.bottom,
+        geom.width,
+        effH,
+        window.innerWidth,
+        window.innerHeight
+      );
+      hostEl.style.left = `${clamped.left}px`;
+      hostEl.style.bottom = `${clamped.bottom}px`;
+      hostEl.style.top = '';
+    } else {
+      hostEl.style.left = `${geom.left}px`;
+      hostEl.style.top = '';
+      hostEl.style.bottom = `${geom.bottom}px`;
     }
 
     const data = state.normalized;
@@ -2761,10 +2963,41 @@
     if (!state.prefs.collapsed) {
       const handle = document.createElement('div');
       handle.className = 'resize-handle';
-      handle.title = zh ? '上下拖拽调整面板高度' : 'Drag to resize height';
+      handle.title = zh ? '上下拖拽边缘调整面板高度' : 'Drag top edge to resize height';
       attachResizeDrag(handle, geom);
       cardEl.appendChild(handle);
     }
+
+    // 顶部拖拽移动把手（展开和折叠状态下均可拖动，双击或点归位回到默认位置）
+    const dragHandle = document.createElement('div');
+    dragHandle.className = 'drag-handle';
+    dragHandle.title = zh
+      ? hasCustomPos
+        ? '按住拖拽移动面板位置（双击回到左下角）'
+        : '按住拖拽移动面板位置'
+      : hasCustomPos
+      ? 'Drag to move panel (double-click to reset)'
+      : 'Drag to move panel';
+    const grip = document.createElement('span');
+    grip.className = 'drag-grip';
+    grip.appendChild(createSvgIcon('grip', false));
+    dragHandle.appendChild(grip);
+    if (hasCustomPos) {
+      const resetPosBtn = document.createElement('button');
+      resetPosBtn.type = 'button';
+      resetPosBtn.className = 'dock-reset-btn';
+      resetPosBtn.textContent = zh ? '归位' : 'Dock';
+      resetPosBtn.title = zh ? '复位回左下角默认位置' : 'Reset to default bottom-left position';
+      resetPosBtn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        state.prefs.customPos = null;
+        savePrefs(state.prefs);
+        render();
+      });
+      dragHandle.appendChild(resetPosBtn);
+    }
+    attachMoveDrag(dragHandle);
+    cardEl.appendChild(dragHandle);
 
     // Header
     const header = document.createElement('div');
@@ -3011,7 +3244,10 @@
         nextGeom.width !== lastGeometry.width ||
         nextGeom.bottom !== lastGeometry.bottom ||
         nextGeom.safeMaxHeight !== lastGeometry.safeMaxHeight ||
-        nextGeom.settingsText !== lastGeometry.settingsText;
+        nextGeom.settingsText !== lastGeometry.settingsText ||
+        (state.prefs.customPos &&
+          (nextGeom.viewportW !== lastGeometry.viewportW ||
+            nextGeom.viewportH !== lastGeometry.viewportH));
       if (changed) {
         lastGeometry = nextGeom;
         render();
@@ -3114,6 +3350,7 @@
     parseProtoDurationSec,
     extractQuotaInfo,
     locateSidebarGeometry,
+    clampPosition,
     getPoolPriority,
     filterVisibleEntries,
     mergeCapturedHeaders,
