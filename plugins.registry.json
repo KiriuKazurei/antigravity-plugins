@@ -18,6 +18,17 @@
       }
     },
     {
+      "dir": "antigravity-memory",
+      "kind": "hybrid",
+      "needsHostLoader": true,
+      "mcp": {
+        "serverKey": "memory",
+        "script": "scripts/memory_mcp.py",
+        "resourceUri": "ui://memory/app.html",
+        "entrypoints": []
+      }
+    },
+    {
       "dir": "antigravity-context-doctor",
       "kind": "hybrid",
       "needsHostLoader": true,

@@ -1,0 +1,10 @@
+{
+  "mcpServers": {
+    "memory": {
+      "command": "python",
+      "args": [
+        "${PLUGIN_ROOT}/scripts/memory_mcp.py"
+      ]
+    }
+  }
+}

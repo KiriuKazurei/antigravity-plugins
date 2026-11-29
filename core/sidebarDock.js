@@ -15,7 +15,7 @@
     ) {
       return null;
     }
-    const DOCK_VERSION = 1;
+    const DOCK_VERSION = 2;
     if (window.__AGY_SIDEBAR_DOCK__ && window.__AGY_SIDEBAR_DOCK__.version >= DOCK_VERSION) {
       return window.__AGY_SIDEBAR_DOCK__;
     }
@@ -35,7 +35,7 @@
       if (!el || !el.closest) return false;
       return Boolean(
         el.closest(
-          '#agy-sidebar-plugins-dock, #agy-kb-host, #agy-context-doctor-host, #agy-usage-dashboard-host, #agy-snippets-host, #agy-notifier-host'
+          '#agy-sidebar-plugins-dock, #agy-kb-host, #agy-memory-host, #agy-context-doctor-host, #agy-usage-dashboard-host, #agy-snippets-host, #agy-notifier-host'
         )
       );
     }
@@ -78,6 +78,9 @@
       };
       if (kind === 'book') {
         addPath('M4 19.5v-15A2.5 2.5 0 0 1 6.5 2H20v20H6.5a2.5 2.5 0 0 1 0-5H20');
+      } else if (kind === 'brain') {
+        addPath('M9.5 2A2.5 2.5 0 0 1 12 4.5v15a2.5 2.5 0 0 1-4.96.44 2.5 2.5 0 0 1-2.96-3.08 3 3 0 0 1-.34-5.58 2.5 2.5 0 0 1 1.32-4.24 2.5 2.5 0 0 1 4.44-1.54');
+        addPath('M14.5 2A2.5 2.5 0 0 0 12 4.5v15a2.5 2.5 0 0 0 4.96.44 2.5 2.5 0 0 0 2.96-3.08 3 3 0 0 0 .34-5.58 2.5 2.5 0 0 0-1.32-4.24 2.5 2.5 0 0 0-4.44-1.54');
       } else if (kind === 'bell') {
         addPath('M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9');
         addPath('M13.73 21a2 2 0 0 1-3.46 0');

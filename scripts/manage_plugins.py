@@ -49,6 +49,7 @@ PRESERVE_RUNTIME_FILES = {
     "context-doctor-config.json",
     "context-menu-config.json",
     "kb-config.json",
+    "memory-config.json",
     "notify.log",
 }
 

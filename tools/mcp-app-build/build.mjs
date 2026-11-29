@@ -35,6 +35,13 @@ const APPS = [
     entryCss: path.join(repoRoot, 'antigravity-notifier', 'app', 'src', 'styles.css'),
     outHtml: path.join(repoRoot, 'antigravity-notifier', 'app', 'dist', 'app.html'),
   },
+  {
+    name: 'antigravity-memory',
+    title: 'Antigravity 记忆库',
+    entryJs: path.join(repoRoot, 'antigravity-memory', 'app', 'src', 'main.js'),
+    entryCss: path.join(repoRoot, 'antigravity-memory', 'app', 'src', 'styles.css'),
+    outHtml: path.join(repoRoot, 'antigravity-memory', 'app', 'dist', 'app.html'),
+  },
 ];
 
 function escapeInlineScript(code) {
