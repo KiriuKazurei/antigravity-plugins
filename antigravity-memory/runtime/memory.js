@@ -1,8 +1,9 @@
 /**
- * Antigravity 长期与犯错记忆库 (antigravity-memory) 侧边栏运行时
- * - 接入左侧栏统一插件 Dock（`记忆库` / 快捷键 `Alt+M`），Shadow DOM 样式隔离
- * - 通过 pluginLoader.js 本地 Loopback Bridge (`window.__AGY_MEMORY_BRIDGE__`) 直接调用 memory_core.py
- * - 四视图管理：长期记忆（含 AGENTS.md 建议草稿）/ 犯错记忆 / RP 剧情档案 / 待确认与设置
+ * Antigravity 长期与犯错记忆库 (antigravity-memory) 右侧栏原生标签页运行时
+ * - 接入右侧辅助栏原生顶部标签页（`+ > 插件 > 记忆库` / 左侧栏 Dock / `Alt+M`），Shadow DOM 样式隔离
+ * - 与 antigravity-kb、antigravity-context-doctor 等右侧栏标签页通过 agy-aux-plugin-activated 互斥协同
+ * - 通过 pluginLoader.js 本地 Loopback Bridge (`window.__AGY_MEMORY_BRIDGE__`) 调用 --daemon Worker
+ * - 支持 0ms sessionStorage 秒开快照与切走/关闭后 10s 自动低功耗休眠
  */
 (function () {
   'use strict';
@@ -18,6 +19,7 @@
 
   const HOST_ID = 'agy-memory-host';
   const SNAPSHOT_KEY = 'agy_memory_snapshot_v1';
+  const AUX_TAB_CONTROLS = 'button, [role="tab"], [role="button"], [draggable="true"]';
 
   // ==================== 纯函数工具（供 UI 与 Node 单元测试复用） ====================
 
@@ -105,7 +107,7 @@
     return;
   }
 
-  // ==================== Bridge 调用封装 ====================
+  // ==================== Bridge & 快照封装 ====================
 
   async function callMemoryRpc(action, args) {
     if (!bridgeInfo || !bridgeInfo.url || !bridgeInfo.token) {
@@ -119,8 +121,7 @@
       },
       body: JSON.stringify({ action, args: args || {} }),
     });
-    const data = await resp.json().catch(() => ({ ok: false, error: '响应解析失败' }));
-    return data;
+    return resp.json().catch(() => ({ ok: false, error: '响应解析失败' }));
   }
 
   async function notifyBridgeIdle() {
@@ -163,10 +164,14 @@
     } catch (_) {}
   }
 
-  // ==================== UI 状态与渲染 ====================
+  // ==================== UI 状态 ====================
 
   const state = {
-    open: false,
+    open: false, // 当前记忆库标签页是否为激活视图
+    tabOpen: false, // 记忆库标签页是否挂载在右侧栏顶栏
+    openedInNativePane: false,
+    allowFloatingFallback: false,
+    lastAuxRect: null,
     tab: 'long_term', // long_term | mistake | rp | settings
     query: '',
     category: 'all',
@@ -176,8 +181,7 @@
     config: null,
     rpProfiles: [],
     activeRpProfile: '',
-    selectedId: '',
-    editing: null, // null 或表单对象
+    editing: null,
     creatingRp: false,
     agentsDraft: '',
     toast: '',
@@ -187,6 +191,699 @@
 
   let hostEl = null;
   let shadow = null;
+  let paneElRef = null;
+
+  // ==================== 原生右侧栏定位与标签页挂载（对齐 antigravity-kb） ====================
+
+  function isOutsidePluginHosts(el) {
+    if (!el || !el.closest) return true;
+    return !el.closest(
+      `#${HOST_ID}, #agy-sidebar-plugins-dock, #agy-kb-host, #agy-context-doctor-host, #agy-usage-dashboard-host, #agy-snippets-host, #agy-notifier-host`
+    );
+  }
+
+  function hasLeftSidebarAnchor(container) {
+    if (!container || !container.querySelectorAll) return false;
+    const btns = container.querySelectorAll('button, a, [role="button"]');
+    for (let i = 0; i < btns.length; i++) {
+      const b = btns[i];
+      if (!b || typeof b.getBoundingClientRect !== 'function') continue;
+      const txt = (b.textContent || '').trim();
+      const aria = (b.getAttribute && (b.getAttribute('aria-label') || '')) || '';
+      if (/^(Settings|设置)$/i.test(txt || aria.trim())) {
+        const r = b.getBoundingClientRect();
+        if (r.left >= 0 && r.left < 240 && r.bottom > (window.innerHeight || 800) - 140) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  function isPlusTabButton(b, r) {
+    if (!b) return false;
+    const txt = (b.textContent || '').trim();
+    const aria = (b.getAttribute && (b.getAttribute('aria-label') || b.getAttribute('title') || '')) || '';
+    if (
+      txt === '+' ||
+      /new\s*tab|add\s*tab|new\s*pane|open\s*tab|新建标签|添加标签|打开新标签/i.test(aria.trim())
+    ) {
+      return true;
+    }
+    if (!txt && r && r.width >= 16 && r.width <= 38 && r.height >= 16 && r.height <= 38) {
+      if (/^(add|new|plus|新建|添加)$/i.test(aria.trim())) return true;
+      const svg = b.querySelector ? b.querySelector('svg') : null;
+      const svgCls = svg && svg.getAttribute ? String(svg.getAttribute('class') || '') : '';
+      if (/plus/i.test(svgCls)) return true;
+    }
+    return false;
+  }
+
+  function isExcludedTabControl(el) {
+    if (!el) return true;
+    if (el.tagName === 'A') return true;
+    if (
+      el.getAttribute &&
+      (el.getAttribute('data-agy-mem-tab') === '1' ||
+        el.getAttribute('data-agy-kb-tab') === '1' ||
+        el.getAttribute('data-agy-cd-tab') === '1')
+    ) {
+      return true;
+    }
+    if (
+      el.closest &&
+      el.closest(
+        '[data-agy-mem-tab="1"], [data-agy-kb-tab="1"], [data-agy-cd-tab="1"], [role="menu"], [role="dialog"], article, p, pre, code, .prose, .markdown'
+      )
+    ) {
+      return true;
+    }
+    return false;
+  }
+
+  function findChatComposer() {
+    const selectors = ['textarea', 'div[contenteditable="true"]', '[role="textbox"][contenteditable="true"]'];
+    let best = null;
+    let bestBottom = -1;
+    const innerH = window.innerHeight || 800;
+    for (const sel of selectors) {
+      const nodes = document.querySelectorAll(sel);
+      for (let i = 0; i < nodes.length; i++) {
+        const el = nodes[i];
+        if (!isOutsidePluginHosts(el)) continue;
+        const r = el.getBoundingClientRect();
+        if (r.width < 140 || r.height < 18 || r.bottom <= innerH * 0.35) continue;
+        if (r.bottom >= bestBottom) {
+          bestBottom = r.bottom;
+          best = el;
+        }
+      }
+    }
+    return best;
+  }
+
+  function isRightPaneRect(rect, innerW, innerH, compRect) {
+    if (
+      rect.width < 180 ||
+      rect.height < innerH * 0.45 ||
+      rect.top < -2 ||
+      rect.top > innerH * 0.25 ||
+      rect.right < innerW - 64 ||
+      rect.left < 1 ||
+      rect.left >= innerW - 100
+    ) {
+      return false;
+    }
+    if (compRect && compRect.width > 0) {
+      return rect.left >= compRect.right - 24;
+    }
+    return rect.left >= Math.min(220, innerW * 0.2) && rect.width <= innerW * 0.82;
+  }
+
+  function findAuxPaneByComposerSplit(composer, innerW, innerH) {
+    if (!composer || typeof composer.getBoundingClientRect !== 'function') return null;
+    const compRect = composer.getBoundingClientRect();
+    let cur = composer.parentElement;
+    for (let depth = 0; cur && cur !== document.body && cur !== document.documentElement && depth < 14; depth++) {
+      const children = cur.children || [];
+      if (children.length >= 2) {
+        for (let i = 0; i < children.length; i++) {
+          const sib = children[i];
+          if (!sib || sib === composer || !isOutsidePluginHosts(sib)) continue;
+          if (sib.contains && sib.contains(composer)) continue;
+          if (hasLeftSidebarAnchor(sib)) continue;
+          if (typeof sib.getBoundingClientRect !== 'function') continue;
+          const r = sib.getBoundingClientRect();
+          if (isRightPaneRect(r, innerW, innerH, compRect)) {
+            return sib;
+          }
+        }
+      }
+      cur = cur.parentElement;
+    }
+    return null;
+  }
+
+  function locateNativeAuxTabStrip(paneEl) {
+    if (!document.querySelectorAll || !paneEl) return { found: false };
+    const paneRect = typeof paneEl.getBoundingClientRect === 'function' ? paneEl.getBoundingClientRect() : null;
+    if (!paneRect) return { found: false };
+    const minLeft = paneRect.left - 4;
+    const maxRight = paneRect.right + 4;
+    const minTop = paneRect.top - 4;
+    const maxTop = paneRect.top + 56;
+
+    const btns = paneEl.querySelectorAll(AUX_TAB_CONTROLS);
+    let plusBtn = null;
+    let tabAnchor = null;
+    const dynamicCandidates = [];
+
+    for (let i = 0; i < btns.length; i++) {
+      const b = btns[i];
+      if (!isOutsidePluginHosts(b) || typeof b.getBoundingClientRect !== 'function') continue;
+      if (isExcludedTabControl(b)) continue;
+      const r = b.getBoundingClientRect();
+      if (
+        r.top < minTop ||
+        r.top > maxTop ||
+        r.height < 12 ||
+        r.height > 56 ||
+        r.left < minLeft ||
+        r.right > maxRight ||
+        r.width <= 0
+      ) {
+        continue;
+      }
+      const txt = (b.textContent || '').trim();
+      const role = (b.getAttribute && (b.getAttribute('role') || '').trim()) || '';
+
+      if (isPlusTabButton(b, r)) {
+        if (!plusBtn || r.left < plusBtn.getBoundingClientRect().left) plusBtn = b;
+      } else if (
+        role === 'tab' ||
+        /^(审查确认|Review Changes?|Open File|终端|Terminal|浏览器|Browser|Swarm|Side Question|New Tab|新建标签页)$/i.test(txt)
+      ) {
+        if (!tabAnchor) tabAnchor = b;
+      } else if (txt && txt.length <= 80 && r.width >= 28 && r.width <= 360) {
+        dynamicCandidates.push({ el: b, rect: r });
+      }
+    }
+
+    if (!tabAnchor && dynamicCandidates.length > 0) {
+      dynamicCandidates.sort((a, b) => a.rect.top - b.rect.top || a.rect.left - b.rect.left);
+      tabAnchor = dynamicCandidates[0].el;
+    }
+
+    if (!plusBtn && tabAnchor && tabAnchor.parentElement) {
+      const tr = tabAnchor.getBoundingClientRect();
+      let searchRoot = tabAnchor.parentElement;
+      if (
+        searchRoot.parentElement &&
+        searchRoot.parentElement !== document.body &&
+        searchRoot.parentElement !== paneEl &&
+        searchRoot.parentElement.getBoundingClientRect().height <= 68
+      ) {
+        searchRoot = searchRoot.parentElement;
+      }
+      const pBtns = searchRoot.querySelectorAll('button, [role="button"]');
+      for (let i = 0; i < pBtns.length; i++) {
+        const pb = pBtns[i];
+        if (pb === tabAnchor || isExcludedTabControl(pb)) continue;
+        const pr = pb.getBoundingClientRect();
+        const ptxt = (pb.textContent || '').trim();
+        if (
+          pr.left >= tr.right - 4 &&
+          pr.right <= maxRight &&
+          pr.width >= 16 &&
+          pr.width <= 44 &&
+          pr.height >= 16 &&
+          pr.height <= 44 &&
+          Math.abs(pr.top - tr.top) <= 14 &&
+          (!ptxt || ptxt === '+')
+        ) {
+          plusBtn = pb;
+          break;
+        }
+      }
+    }
+
+    const refEl = tabAnchor || plusBtn;
+    if (!refEl || !refEl.parentElement) return { found: false };
+    let stripEl = refEl.parentElement;
+    while (stripEl !== paneEl) {
+      const needsClimbForSingleChild = stripEl.children && stripEl.children.length === 1;
+      const needsClimbForPlus = Boolean(plusBtn && stripEl.contains && !stripEl.contains(plusBtn));
+      if (
+        (needsClimbForSingleChild || needsClimbForPlus) &&
+        stripEl.parentElement &&
+        stripEl.parentElement !== document.body &&
+        stripEl.parentElement !== paneEl
+      ) {
+        const pr = stripEl.parentElement.getBoundingClientRect();
+        if (pr && pr.height > 0 && pr.height <= 68) {
+          stripEl = stripEl.parentElement;
+          continue;
+        }
+      }
+      break;
+    }
+    let headerEl = stripEl;
+    while (
+      headerEl.parentElement &&
+      headerEl.parentElement !== document.body &&
+      headerEl.parentElement !== paneEl
+    ) {
+      const pr = headerEl.parentElement.getBoundingClientRect();
+      if (pr && pr.height > 0 && pr.height <= 68) {
+        headerEl = headerEl.parentElement;
+        continue;
+      }
+      break;
+    }
+    const rect = headerEl.getBoundingClientRect();
+    if (stripEl === paneEl || rect.height <= 0 || rect.height > 68) return { found: false };
+    return {
+      found: true,
+      stripEl,
+      headerEl,
+      plusBtn,
+      tabAnchor,
+      rect: {
+        left: Math.round(rect.left),
+        top: Math.round(rect.top),
+        right: Math.round(rect.right),
+        bottom: Math.round(rect.bottom),
+        width: Math.round(rect.width),
+        height: Math.round(rect.height),
+      },
+    };
+  }
+
+  function locateNativeAuxPane() {
+    if (!document.querySelectorAll) return { found: false };
+    const innerW = window.innerWidth || 1280;
+    const innerH = window.innerHeight || 800;
+    const composer = findChatComposer();
+    const compRect = composer && typeof composer.getBoundingClientRect === 'function' ? composer.getBoundingClientRect() : null;
+    let best = findAuxPaneByComposerSplit(composer, innerW, innerH);
+    let strip = best ? locateNativeAuxTabStrip(best) : { found: false };
+
+    if (!best) {
+      const seen = new Set();
+      for (const control of document.querySelectorAll(AUX_TAB_CONTROLS)) {
+        if (!isOutsidePluginHosts(control) || isExcludedTabControl(control)) continue;
+        const cr = control.getBoundingClientRect();
+        if (!cr.width || !cr.height || cr.top < 0 || cr.top > innerH * 0.25) continue;
+        if (compRect && compRect.width > 0 && cr.left < compRect.right - 24) continue;
+        for (let pane = control.parentElement; pane && pane !== document.body && !seen.has(pane); pane = pane.parentElement) {
+          seen.add(pane);
+          const pr = pane.getBoundingClientRect();
+          if (
+            !isRightPaneRect(pr, innerW, innerH, compRect) ||
+            cr.top > pr.top + 56 ||
+            (composer && pane.contains(composer)) ||
+            hasLeftSidebarAnchor(pane)
+          ) {
+            continue;
+          }
+          const scoped = locateNativeAuxTabStrip(pane);
+          if (scoped.found) {
+            best = pane;
+            strip = scoped;
+            break;
+          }
+        }
+        if (best) break;
+      }
+    }
+
+    if (best) {
+      if (!strip || !strip.found) strip = locateNativeAuxTabStrip(best);
+      const r = best.getBoundingClientRect();
+      let radius = 10;
+      try {
+        const br = parseFloat(window.getComputedStyle(best).borderRadius);
+        if (Number.isFinite(br) && br >= 0 && br <= 20) radius = br;
+      } catch (_) {}
+      const contentTop = strip.found
+        ? Math.max(Math.round(r.top), Math.round(strip.rect.bottom + 2))
+        : Math.round(r.top) + 44;
+      let bgColor = '';
+      try {
+        const bg = window.getComputedStyle(best).backgroundColor;
+        if (bg && bg !== 'rgba(0, 0, 0, 0)' && bg !== 'transparent') bgColor = bg;
+      } catch (_) {}
+      return {
+        found: true,
+        paneEl: best,
+        strip,
+        hasNativeTabStrip: strip.found,
+        left: Math.round(r.left),
+        paneTop: Math.round(r.top),
+        top: contentTop,
+        width: Math.round(r.width),
+        height: Math.max(180, Math.round(r.bottom - contentTop)),
+        radius,
+        bgColor,
+      };
+    }
+    return { found: false, hasNativeTabStrip: false };
+  }
+
+  function findRightPaneToggleButton() {
+    const innerW = window.innerWidth || 1280;
+    const btns = document.querySelectorAll('button, [role="button"]');
+    let fallbackRightmost = null;
+    let bestRight = -1;
+    for (let i = 0; i < btns.length; i++) {
+      const b = btns[i];
+      if (!isOutsidePluginHosts(b) || typeof b.getBoundingClientRect !== 'function') continue;
+      const r = b.getBoundingClientRect();
+      if (r.top >= 0 && r.top <= 80 && r.right >= innerW - 90 && r.width >= 16 && r.width <= 48 && r.height >= 16 && r.height <= 48) {
+        const lbl = (b.getAttribute('aria-label') || b.getAttribute('title') || '').trim();
+        if (/minimi|maximi|restore|close|最小化|最大化|还原|关闭/i.test(lbl)) continue;
+        const iconClass = b.querySelector?.('svg')?.getAttribute('class') || '';
+        if (
+          /side\s*(?:bar|pane|panel)|right\s*(?:side\s?bar|pane|panel)|aux(?:iliary)?\s*pane|secondary\s*side|辅助侧栏|右侧[边栏面板]|侧边[栏面板]/i.test(lbl) ||
+          /panel-right(?:-open)?\b/i.test(iconClass)
+        ) {
+          return b;
+        }
+        if (r.top >= 22 && r.right >= innerW - 60 && r.right > bestRight) {
+          bestRight = r.right;
+          fallbackRightmost = b;
+        }
+      }
+    }
+    return fallbackRightmost;
+  }
+
+  function buildBrainIconSvg(size) {
+    const ns = 'http://www.w3.org/2000/svg';
+    const svg = document.createElementNS(ns, 'svg');
+    svg.setAttribute('viewBox', '0 0 24 24');
+    svg.setAttribute('width', String(size || 14));
+    svg.setAttribute('height', String(size || 14));
+    svg.setAttribute('fill', 'none');
+    svg.setAttribute('stroke', 'currentColor');
+    svg.setAttribute('stroke-width', '1.8');
+    svg.setAttribute('stroke-linecap', 'round');
+    svg.setAttribute('stroke-linejoin', 'round');
+    svg.style.flexShrink = '0';
+    svg.style.opacity = '0.88';
+    const p1 = document.createElementNS(ns, 'path');
+    p1.setAttribute('d', 'M9.5 2A2.5 2.5 0 0 1 12 4.5v15a2.5 2.5 0 0 1-4.96.44 2.5 2.5 0 0 1-2.96-3.08 3 3 0 0 1-.34-5.58 2.5 2.5 0 0 1 1.32-4.24 2.5 2.5 0 0 1 4.44-1.54');
+    const p2 = document.createElementNS(ns, 'path');
+    p2.setAttribute('d', 'M14.5 2A2.5 2.5 0 0 0 12 4.5v15a2.5 2.5 0 0 0 4.96.44 2.5 2.5 0 0 0 2.96-3.08 3 3 0 0 0 .34-5.58 2.5 2.5 0 0 0-1.32-4.24 2.5 2.5 0 0 0-4.44-1.54');
+    svg.appendChild(p1);
+    svg.appendChild(p2);
+    return svg;
+  }
+
+  function ensureAuxTabStyles() {
+    if (!document.head || document.getElementById('agy-mem-aux-style')) return;
+    const st = document.createElement('style');
+    st.id = 'agy-mem-aux-style';
+    st.textContent = `
+      .agy-mem-menu-btn {
+        display: flex; align-items: center; justify-content: space-between; gap: 8px;
+        width: 100%; padding: 6px 10px; border: none; border-radius: 6px;
+        background: transparent; color: inherit; font-family: inherit; font-size: 13px;
+        line-height: 1.35; text-align: left; cursor: pointer; transition: background 0.12s ease;
+      }
+      .agy-mem-menu-btn:hover { background: rgba(127, 127, 127, 0.16); }
+      .agy-mem-menu-left { display: flex; align-items: center; gap: 8px; min-width: 0; }
+      .agy-mem-menu-badge {
+        font-size: 11px; font-weight: 500; padding: 1px 6px; border-radius: 999px;
+        background: rgba(127, 127, 127, 0.16); color: inherit; opacity: 0.78;
+      }
+      .agy-mem-aux-tab {
+        display: inline-flex; align-items: center; gap: 6px; height: 28px;
+        padding: 0 7px 0 10px; margin: 0 2px; border-radius: 999px;
+        border: 1px solid transparent; background: transparent; color: inherit;
+        opacity: 0.68; font-family: inherit; font-size: 12.5px; font-weight: 500;
+        line-height: 1; cursor: pointer; white-space: nowrap; flex-shrink: 0; user-select: none;
+        transition: background 0.12s ease, opacity 0.12s ease, border-color 0.12s ease;
+      }
+      .agy-mem-aux-tab:hover { opacity: 0.95; background: rgba(127, 127, 127, 0.12); }
+      .agy-mem-aux-tab[data-active="true"] {
+        opacity: 1; background: rgba(127, 127, 127, 0.18); border-color: rgba(127, 127, 127, 0.22);
+      }
+      .agy-mem-aux-tab-count { font-size: 11px; opacity: 0.7; font-variant-numeric: tabular-nums; }
+      .agy-mem-aux-tab-close {
+        display: inline-flex; align-items: center; justify-content: center;
+        width: 16px; height: 16px; border-radius: 999px; font-size: 11px; opacity: 0.6;
+      }
+      .agy-mem-aux-tab-close:hover { opacity: 1; background: rgba(127, 127, 127, 0.24); }
+      *:has(> [data-agy-mem-tab="1"][data-active="true"]) > button:not([data-agy-mem-tab="1"]),
+      *:has(> [data-agy-mem-tab="1"][data-active="true"]) > [role="tab"]:not([data-agy-mem-tab="1"]) {
+        opacity: 0.58 !important;
+      }
+    `;
+    document.head.appendChild(st);
+  }
+
+  function removeAuxTabFromStrip() {
+    document.querySelectorAll('[data-agy-mem-tab="1"]').forEach((node) => {
+      node.parentNode?.removeChild(node);
+    });
+  }
+
+  function syncAuxTabInStrip(strip) {
+    if (!state.tabOpen) {
+      removeAuxTabFromStrip();
+      return false;
+    }
+    ensureAuxTabStyles();
+    if (!strip || !strip.found) {
+      const aux = locateNativeAuxPane();
+      strip = aux.found ? aux.strip : { found: false };
+    }
+    if (!strip || !strip.found || !strip.stripEl) {
+      removeAuxTabFromStrip();
+      return false;
+    }
+
+    let tabEl = strip.stripEl.querySelector('[data-agy-mem-tab="1"]');
+    document.querySelectorAll('[data-agy-mem-tab="1"]').forEach((node) => {
+      if (node !== tabEl) node.parentNode?.removeChild(node);
+    });
+
+    if (!tabEl) {
+      tabEl = document.createElement('button');
+      tabEl.type = 'button';
+      tabEl.setAttribute('data-agy-mem-tab', '1');
+      tabEl.setAttribute('role', 'tab');
+      tabEl.className = 'agy-mem-aux-tab';
+
+      const icon = buildBrainIconSvg(14);
+      const lbl = document.createElement('span');
+      lbl.className = 'agy-mem-aux-tab-lbl';
+      lbl.textContent = '记忆库';
+      const cnt = document.createElement('span');
+      cnt.className = 'agy-mem-aux-tab-count';
+      const closeX = document.createElement('span');
+      closeX.className = 'agy-mem-aux-tab-close';
+      closeX.textContent = '✕';
+      closeX.title = '关闭标签页';
+      closeX.addEventListener('click', (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        closeMemoryTab();
+      });
+      tabEl.appendChild(icon);
+      tabEl.appendChild(lbl);
+      tabEl.appendChild(cnt);
+      tabEl.appendChild(closeX);
+      tabEl.addEventListener('click', (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        openMemoryInPane(false);
+      });
+
+      let insertRef = strip.plusBtn;
+      while (insertRef && insertRef.parentElement !== strip.stripEl) insertRef = insertRef.parentElement;
+      if (insertRef) strip.stripEl.insertBefore(tabEl, insertRef);
+      else strip.stripEl.appendChild(tabEl);
+    }
+
+    tabEl.setAttribute('data-active', state.open ? 'true' : 'false');
+    tabEl.setAttribute('aria-selected', state.open ? 'true' : 'false');
+    const cntNode = tabEl.querySelector('.agy-mem-aux-tab-count');
+    if (cntNode) cntNode.textContent = state.stats.total > 0 ? String(state.stats.total) : '';
+    return true;
+  }
+
+  function syncPluginsMenuInjection() {
+    if (!document.querySelectorAll) return;
+    const containers = document.querySelectorAll('[role="menu"], [data-radix-menu-content], [data-radix-popper-content-wrapper]');
+    for (let i = 0; i < containers.length; i++) {
+      const c = containers[i];
+      if (!isOutsidePluginHosts(c) || c.querySelector('[data-agy-mem-menu-item="1"]')) continue;
+      const btns = c.querySelectorAll('button, [role="menuitem"]');
+      let anchorBtn = null;
+      for (let k = 0; k < btns.length; k++) {
+        const t = (btns[k].textContent || '').trim();
+        if (/^(Swarm|知识库|Knowledge Base)$/i.test(t)) {
+          anchorBtn = btns[k];
+        }
+      }
+      if (!anchorBtn || !anchorBtn.parentElement) continue;
+      ensureAuxTabStyles();
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.setAttribute('data-agy-mem-menu-item', '1');
+      btn.setAttribute('role', 'menuitem');
+      btn.className = 'agy-mem-menu-btn';
+      const left = document.createElement('span');
+      left.className = 'agy-mem-menu-left';
+      left.appendChild(buildBrainIconSvg(15));
+      const lbl = document.createElement('span');
+      lbl.textContent = '记忆库';
+      left.appendChild(lbl);
+      const badge = document.createElement('span');
+      badge.className = 'agy-mem-menu-badge';
+      badge.textContent = state.stats.total > 0 ? `${state.stats.total} 条` : 'Alt+M';
+      btn.appendChild(left);
+      btn.appendChild(badge);
+      btn.addEventListener('click', (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        try {
+          document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', bubbles: true }));
+        } catch (_) {}
+        openMemoryInPane(true);
+      });
+      if (anchorBtn.nextSibling) anchorBtn.parentElement.insertBefore(btn, anchorBtn.nextSibling);
+      else anchorBtn.parentElement.appendChild(btn);
+    }
+  }
+
+  function applyPaneGeometry() {
+    ensureHost();
+    const aux = state.tabOpen ? locateNativeAuxPane() : { found: false };
+    if (aux.found) {
+      syncAuxTabInStrip(aux.strip || { found: false });
+      state.openedInNativePane = true;
+      state.allowFloatingFallback = false;
+      state.lastAuxRect = aux;
+      if (paneElRef) {
+        if (!state.open) {
+          paneElRef.style.display = 'none';
+          return;
+        }
+        paneElRef.style.display = 'flex';
+        paneElRef.style.left = `${aux.left}px`;
+        paneElRef.style.top = `${aux.top}px`;
+        paneElRef.style.right = 'auto';
+        paneElRef.style.bottom = 'auto';
+        paneElRef.style.width = `${aux.width}px`;
+        paneElRef.style.height = `${aux.height}px`;
+        paneElRef.style.borderRadius = `0 0 ${aux.radius || 10}px ${aux.radius || 10}px`;
+        paneElRef.style.boxShadow = 'none';
+        paneElRef.style.borderTop = 'none';
+      }
+      return;
+    }
+
+    removeAuxTabFromStrip();
+    if (state.openedInNativePane) {
+      state.openedInNativePane = false;
+      state.allowFloatingFallback = false;
+    }
+    state.lastAuxRect = null;
+
+    if (paneElRef) {
+      const showFallback = Boolean(state.open && state.allowFloatingFallback);
+      if (!showFallback) {
+        paneElRef.style.display = 'none';
+        return;
+      }
+      const w = Math.min(500, Math.max(360, Math.round((window.innerWidth || 1280) * 0.36)));
+      paneElRef.style.display = 'flex';
+      paneElRef.style.left = `${(window.innerWidth || 1280) - w - 14}px`;
+      paneElRef.style.top = '48px';
+      paneElRef.style.right = 'auto';
+      paneElRef.style.bottom = 'auto';
+      paneElRef.style.width = `${w}px`;
+      paneElRef.style.height = `${Math.max(320, (window.innerHeight || 800) - 64)}px`;
+      paneElRef.style.borderRadius = '10px';
+    }
+  }
+
+  function openMemoryInPane(tryOpenNativePane) {
+    const aux = locateNativeAuxPane();
+    if (!aux.found && tryOpenNativePane) {
+      const toggleBtn = findRightPaneToggleButton();
+      if (toggleBtn && typeof toggleBtn.click === 'function' && toggleBtn.getAttribute?.('aria-expanded') !== 'true') {
+        try {
+          toggleBtn.click();
+        } catch (_) {}
+        activateMemoryState({ found: false }, false);
+        setTimeout(() => {
+          if (!state.open) return;
+          const nextAux = locateNativeAuxPane();
+          activateMemoryState(nextAux, !nextAux.found);
+        }, 180);
+        return;
+      }
+    }
+    activateMemoryState(aux, Boolean(tryOpenNativePane && !aux.found));
+  }
+
+  function activateMemoryState(aux, allowFallback) {
+    state.tabOpen = true;
+    state.open = true;
+    state.openedInNativePane = Boolean(aux && aux.found);
+    state.allowFloatingFallback = Boolean(allowFallback);
+    state.lastAuxRect = aux && aux.found ? aux : null;
+    window.__AGY_ACTIVE_AUX_PLUGIN__ = 'antigravity-memory';
+    try {
+      window.dispatchEvent(new CustomEvent('agy-aux-plugin-activated', { detail: { id: 'antigravity-memory' } }));
+    } catch (_) {}
+
+    if (state.items.length === 0) {
+      const snap = loadSnapshot();
+      if (snap && Array.isArray(snap.items)) {
+        state.items = snap.items;
+        state.stats = snap.stats || state.stats;
+        state.rpProfiles = snap.rpProfiles || [];
+        state.activeRpProfile = snap.activeRpProfile || '';
+      }
+    }
+    ensureHost();
+    render();
+    applyPaneGeometry();
+    if (window.__AGY_SIDEBAR_DOCK__ && typeof window.__AGY_SIDEBAR_DOCK__.refresh === 'function') {
+      window.__AGY_SIDEBAR_DOCK__.refresh();
+    }
+    void refreshState();
+  }
+
+  function switchAwayFromMemory() {
+    if (!state.open) return;
+    state.open = false;
+    state.allowFloatingFallback = false;
+    if (window.__AGY_ACTIVE_AUX_PLUGIN__ === 'antigravity-memory') {
+      window.__AGY_ACTIVE_AUX_PLUGIN__ = '';
+    }
+    render();
+    applyPaneGeometry();
+    if (window.__AGY_SIDEBAR_DOCK__ && typeof window.__AGY_SIDEBAR_DOCK__.refresh === 'function') {
+      window.__AGY_SIDEBAR_DOCK__.refresh();
+    }
+    void notifyBridgeIdle();
+  }
+
+  function closeMemoryTab() {
+    state.tabOpen = false;
+    state.open = false;
+    state.openedInNativePane = false;
+    state.allowFloatingFallback = false;
+    state.lastAuxRect = null;
+    if (window.__AGY_ACTIVE_AUX_PLUGIN__ === 'antigravity-memory') {
+      window.__AGY_ACTIVE_AUX_PLUGIN__ = '';
+    }
+    removeAuxTabFromStrip();
+    render();
+    if (window.__AGY_SIDEBAR_DOCK__ && typeof window.__AGY_SIDEBAR_DOCK__.refresh === 'function') {
+      window.__AGY_SIDEBAR_DOCK__.refresh();
+    }
+    void notifyBridgeIdle();
+  }
+
+  function togglePanel(forceOpen) {
+    const next = typeof forceOpen === 'boolean' ? forceOpen : !state.open;
+    if (next) {
+      openMemoryInPane(true);
+    } else if (state.openedInNativePane) {
+      switchAwayFromMemory();
+    } else {
+      closeMemoryTab();
+    }
+  }
+
+  // ==================== 主题、Toast 与数据刷新 ====================
 
   function detectDark() {
     try {
@@ -211,7 +908,7 @@
 
   async function refreshState() {
     state.loading = true;
-    render();
+    renderBodyOnly();
     try {
       const res = await callMemoryRpc('get_state', { limit: 300 });
       if (res && res.ok) {
@@ -229,32 +926,7 @@
     } finally {
       state.loading = false;
       render();
-    }
-  }
-
-  function togglePanel(forceOpen) {
-    const next = typeof forceOpen === 'boolean' ? forceOpen : !state.open;
-    state.open = next;
-    ensureHost();
-    if (next && state.items.length === 0) {
-      // 快速启动：先 0ms 渲染会话快照，后台静默同步最新数据
-      const snap = loadSnapshot();
-      if (snap && Array.isArray(snap.items)) {
-        state.items = snap.items;
-        state.stats = snap.stats || state.stats;
-        state.rpProfiles = snap.rpProfiles || [];
-        state.activeRpProfile = snap.activeRpProfile || '';
-      }
-    }
-    render();
-    if (window.__AGY_SIDEBAR_DOCK__ && typeof window.__AGY_SIDEBAR_DOCK__.refresh === 'function') {
-      window.__AGY_SIDEBAR_DOCK__.refresh();
-    }
-    if (next) {
-      void refreshState();
-    } else {
-      // 关闭面板后通知 Bridge 缩短休眠倒计时，更快进入 0 进程待机低功耗状态
-      void notifyBridgeIdle();
+      applyPaneGeometry();
     }
   }
 
@@ -264,15 +936,15 @@
     if (!hostEl) {
       hostEl = document.createElement('div');
       hostEl.id = HOST_ID;
-      hostEl.style.cssText = 'position:fixed;inset:0;pointer-events:none;z-index:2147483000;';
+      hostEl.style.cssText = 'position:fixed;inset:0;pointer-events:none;z-index:2147482900;';
       document.body.appendChild(hostEl);
     }
     shadow = hostEl.shadowRoot || hostEl.attachShadow({ mode: 'open' });
   }
 
   function getStyles(isDark) {
-    const bg = isDark ? '#181a1f' : '#ffffff';
-    const bgSub = isDark ? '#20232a' : '#f5f6f8';
+    const bg = (state.lastAuxRect && state.lastAuxRect.bgColor) || (isDark ? '#181a1f' : '#ffffff');
+    const bgSub = isDark ? 'rgba(255,255,255,0.04)' : '#f5f6f8';
     const fg = isDark ? '#e6e8ec' : '#1f2328';
     const muted = isDark ? '#9aa2b1' : '#57606a';
     const border = isDark ? 'rgba(255,255,255,0.1)' : 'rgba(31,35,40,0.12)';
@@ -283,13 +955,11 @@
       :host { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", "Microsoft YaHei", sans-serif; }
       * { box-sizing: border-box; }
       .panel {
-        position: fixed; top: 38px; right: 12px; bottom: 12px; width: 440px; max-width: calc(100vw - 24px);
-        background: ${bg}; color: ${fg}; border: 1px solid ${border}; border-radius: 12px;
-        box-shadow: 0 18px 48px rgba(0,0,0,0.35); display: flex; flex-direction: column;
-        pointer-events: auto; overflow: hidden;
+        position: fixed; background: ${bg}; color: ${fg}; border: 1px solid ${border};
+        display: flex; flex-direction: column; pointer-events: auto; overflow: hidden;
       }
-      .header { display: flex; align-items: center; justify-content: space-between; padding: 12px 14px; border-bottom: 1px solid ${border}; background: ${bgSub}; }
-      .title { font-size: 14px; font-weight: 600; display: flex; align-items: center; gap: 6px; }
+      .header { display: flex; align-items: center; justify-content: space-between; padding: 8px 12px; border-bottom: 1px solid ${border}; background: ${bgSub}; }
+      .title { font-size: 13px; font-weight: 600; display: flex; align-items: center; gap: 6px; }
       .actions { display: flex; gap: 6px; align-items: center; }
       .btn {
         border: 1px solid ${border}; background: transparent; color: ${fg}; border-radius: 6px;
@@ -479,12 +1149,8 @@
         </div>
       `;
     }
-    if (state.editing) {
-      return renderEditor();
-    }
-    if (state.tab === 'settings') {
-      return renderSettingsTab();
-    }
+    if (state.editing) return renderEditor();
+    if (state.tab === 'settings') return renderSettingsTab();
 
     const rpBar =
       state.tab === 'rp'
@@ -564,6 +1230,7 @@
     if (!shadow) return;
     if (!state.open) {
       shadow.innerHTML = '';
+      paneElRef = null;
       return;
     }
     const isDark = detectDark();
@@ -572,13 +1239,13 @@
 
     shadow.innerHTML = `
       <style>${getStyles(isDark)}</style>
-      <div class="panel">
+      <div class="panel" id="mem-pane">
         <div class="header">
           <div class="title">记忆库 <span class="badge">${s.total}</span></div>
           <div class="actions">
             <button class="btn" data-action="suggest-agents" title="生成 AGENTS.md 改进建议草稿">AGENTS 建议</button>
             <button class="btn primary" data-action="new-mem">+ 新建</button>
-            <button class="btn" data-action="close">✕</button>
+            <button class="btn" data-action="close" title="关闭记忆库标签页">✕</button>
           </div>
         </div>
         <div class="tabs">
@@ -605,12 +1272,13 @@
         ${state.toast ? `<div class="toast">${escapeHtml(state.toast)}</div>` : ''}
       </div>
     `;
-
+    paneElRef = shadow.getElementById('mem-pane');
     bindEvents();
+    applyPaneGeometry();
   }
 
   async function handleActionClick(act, id) {
-    if (act === 'close') return togglePanel(false);
+    if (act === 'close') return closeMemoryTab();
     if (act === 'refresh') return refreshState();
     if (act === 'new-mem') {
       state.agentsDraft = '';
@@ -822,7 +1490,72 @@
     bindBodyEvents(bodyEl);
   }
 
-  // ==================== 注册左侧栏 Dock 入口与 Alt+M 快捷键 ====================
+  // ==================== 全局协同事件与几何同步 ====================
+
+  let syncScheduled = false;
+  function scheduleAuxSync() {
+    if (syncScheduled) return;
+    syncScheduled = true;
+    const raf = typeof window.requestAnimationFrame === 'function' ? window.requestAnimationFrame : (fn) => setTimeout(fn, 16);
+    raf(() => {
+      syncScheduled = false;
+      syncPluginsMenuInjection();
+      if (state.tabOpen) {
+        applyPaneGeometry();
+      }
+    });
+  }
+
+  window.addEventListener('agy-aux-plugin-activated', (ev) => {
+    const activeId = ev && ev.detail ? ev.detail.id : '';
+    if (activeId && activeId !== 'antigravity-memory') {
+      switchAwayFromMemory();
+    }
+  });
+
+  document.addEventListener(
+    'click',
+    (e) => {
+      if (!state.open || !e.target) return;
+      const t = e.target;
+      if (!isOutsidePluginHosts(t)) return;
+      if (t.closest && t.closest('[data-agy-mem-tab="1"], [data-agy-mem-menu-item="1"]')) return;
+
+      const strip = state.lastAuxRect?.strip || locateNativeAuxPane().strip;
+      if (strip && strip.found && strip.stripEl && strip.stripEl.contains(t)) {
+        const stripBtn = t.closest('button, [role="tab"], [role="button"]');
+        if (stripBtn && strip.stripEl.contains(stripBtn)) {
+          switchAwayFromMemory();
+        }
+        return;
+      }
+      const btn = t.closest('button, [role="tab"], [role="menuitem"], [role="button"]');
+      if (!btn) return;
+      const txt = (btn.textContent || '').trim();
+      if (
+        txt === '+' ||
+        btn.getAttribute('role') === 'tab' ||
+        /^(审查确认|Review Changes?|Open File|终端|Terminal|浏览器|Browser|Side Question|Swarm)$/i.test(txt)
+      ) {
+        switchAwayFromMemory();
+      }
+    },
+    true
+  );
+
+  window.addEventListener('resize', scheduleAuxSync);
+
+  if (typeof MutationObserver === 'function' && document.body) {
+    const obs = new MutationObserver((mutations) => {
+      for (let i = 0; i < mutations.length; i++) {
+        if (isOutsidePluginHosts(mutations[i].target)) {
+          scheduleAuxSync();
+          break;
+        }
+      }
+    });
+    obs.observe(document.body, { childList: true, subtree: true });
+  }
 
   function registerDock() {
     const dock =
@@ -836,7 +1569,7 @@
         order: 25,
         shortcut: 'Alt+M',
         isActive: () => Boolean(state.open),
-        onClick: () => togglePanel(),
+        onClick: () => openMemoryInPane(true),
       });
       return true;
     }

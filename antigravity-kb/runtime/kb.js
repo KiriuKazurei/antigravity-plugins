@@ -858,7 +858,7 @@
 
   function isOutsidePluginHosts(el) {
     if (!el || !el.closest) return true;
-    return !el.closest(`#${HOST_ID}, #agy-sidebar-plugins-dock, #agy-context-doctor-host, #agy-usage-dashboard-host, #agy-snippets-host, #agy-notifier-host`);
+    return !el.closest(`#${HOST_ID}, #agy-sidebar-plugins-dock, #agy-memory-host, #agy-context-doctor-host, #agy-usage-dashboard-host, #agy-snippets-host, #agy-notifier-host`);
   }
 
   function hasLeftSidebarAnchor(container) {
@@ -903,10 +903,10 @@
   function isExcludedTabControl(el) {
     if (!el) return true;
     if (el.tagName === 'A') return true;
-    if (el.getAttribute && (el.getAttribute('data-agy-kb-tab') === '1' || el.getAttribute('data-agy-cd-tab') === '1')) {
+    if (el.getAttribute && (el.getAttribute('data-agy-kb-tab') === '1' || el.getAttribute('data-agy-cd-tab') === '1' || el.getAttribute('data-agy-mem-tab') === '1')) {
       return true;
     }
-    if (el.closest?.('[data-agy-kb-tab="1"], [data-agy-cd-tab="1"], [role="menu"], [role="dialog"], article, p, pre, code, .prose, .markdown')) {
+    if (el.closest?.('[data-agy-kb-tab="1"], [data-agy-cd-tab="1"], [data-agy-mem-tab="1"], [role="menu"], [role="dialog"], article, p, pre, code, .prose, .markdown')) {
       return true;
     }
     return false;
