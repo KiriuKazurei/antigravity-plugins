@@ -4,7 +4,7 @@
   --fg: var(--color-text-primary, #e8e8ec);
   --muted: var(--color-text-secondary, #8e8e98);
   --border: var(--color-border-primary, rgba(255, 255, 255, 0.09));
-  --accent: #4d7cfe;
+  --accent: #6366f1;
 }
 * { box-sizing: border-box; }
 html, body, #app { margin: 0; padding: 0; height: 100%; background: var(--bg); color: var(--fg); font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", sans-serif; }

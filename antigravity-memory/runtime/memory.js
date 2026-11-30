@@ -875,8 +875,8 @@
         --fg: var(--host-fg, #e8e8ec);
         --fg-muted: var(--host-muted-fg, #8e8e98);
         --fg-dim: color-mix(in srgb, var(--fg-muted) 72%, transparent);
-        --accent: var(--host-primary, #4d7cfe);
-        --accent-fg: var(--host-primary-fg, #ffffff);
+        --accent: #6366f1;
+        --accent-fg: #ffffff;
         --accent-soft: color-mix(in srgb, var(--accent) 15%, transparent);
         --green: #7aae66;
         --amber: #cab43e;
@@ -900,8 +900,8 @@
         --fg: var(--host-fg, #1d1f21);
         --fg-muted: var(--host-muted-fg, #5d676f);
         --fg-dim: #9da5ab;
-        --accent: var(--host-primary, #007acc);
-        --accent-fg: var(--host-primary-fg, #ffffff);
+        --accent: #4f46e5;
+        --accent-fg: #ffffff;
         --accent-soft: color-mix(in srgb, var(--accent) 12%, transparent);
         --green: #63984f;
         --amber: #bca136;
@@ -1150,8 +1150,6 @@
           ['--host-card', ['--card', '--vscode-editor-background']],
           ['--host-fg', ['--foreground', '--vscode-foreground']],
           ['--host-muted-fg', ['--muted-foreground']],
-          ['--host-primary', ['--primary']],
-          ['--host-primary-fg', ['--primary-foreground']],
         ];
         for (const [targetVar, srcVars] of colorMap) {
           let resolved = '';
