@@ -1012,7 +1012,7 @@
         padding: 10px 14px 8px; border-bottom: 1px solid var(--border); background: var(--bg); flex-shrink: 0;
       }
       .title { font-size: 13px; font-weight: 600; display: flex; align-items: center; gap: 6px; }
-      .actions { display: flex; gap: 6px; align-items: center; }
+      .actions { display: flex; gap: 6px; align-items: center; flex-shrink: 0; }
       .btn {
         display: inline-flex; align-items: center; justify-content: center; gap: 5px;
         height: 26px; padding: 0 10px; border-radius: var(--r-md);
@@ -1051,9 +1051,9 @@
         background: var(--bg-card); display: flex; flex-direction: column; gap: 6px;
       }
       .card-top { display: flex; justify-content: space-between; align-items: flex-start; gap: 8px; }
-      .card-title { font-size: 13px; font-weight: 600; line-height: 1.4; }
+      .card-title { flex: 1; min-width: 0; word-break: break-word; font-size: 13px; font-weight: 600; line-height: 1.4; }
       .meta-row { display: flex; flex-wrap: wrap; gap: 6px; font-size: 11px; color: var(--fg-muted); align-items: center; }
-      .badge { padding: 1px 6px; border-radius: 999px; border: 1px solid var(--border); font-size: 10.5px; color: var(--fg-muted); }
+      .badge { display: inline-flex; align-items: center; white-space: nowrap; flex-shrink: 0; padding: 1px 7px; border-radius: 999px; border: 1px solid var(--border); font-size: 10.5px; line-height: 1.4; color: var(--fg-muted); }
       .badge.high { color: var(--red); border-color: color-mix(in srgb, var(--red) 45%, transparent); }
       .badge.medium { color: var(--amber); border-color: color-mix(in srgb, var(--amber) 45%, transparent); }
       .badge.pin { color: var(--accent); border-color: color-mix(in srgb, var(--accent) 45%, transparent); background: var(--accent-soft); }
