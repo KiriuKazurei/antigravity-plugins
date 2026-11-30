@@ -1,10 +1,10 @@
 :root {
-  --bg: var(--color-background-primary, #181a1f);
-  --bg-sub: var(--color-background-secondary, #20232a);
-  --fg: var(--color-text-primary, #e6e8ec);
-  --muted: var(--color-text-secondary, #9aa2b1);
-  --border: var(--color-border-primary, rgba(255, 255, 255, 0.12));
-  --accent: #6366f1;
+  --bg: var(--color-background-primary, #141416);
+  --bg-sub: var(--color-background-secondary, rgba(255, 255, 255, 0.045));
+  --fg: var(--color-text-primary, #e8e8ec);
+  --muted: var(--color-text-secondary, #8e8e98);
+  --border: var(--color-border-primary, rgba(255, 255, 255, 0.09));
+  --accent: #4d7cfe;
 }
 * { box-sizing: border-box; }
 html, body, #app { margin: 0; padding: 0; height: 100%; background: var(--bg); color: var(--fg); font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", sans-serif; }
