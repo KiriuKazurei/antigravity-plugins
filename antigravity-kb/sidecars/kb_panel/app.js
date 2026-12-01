@@ -1,12 +1,55 @@
-import {
-  App,
-  applyDocumentTheme,
-  applyHostStyleVariables,
-} from '@modelcontextprotocol/ext-apps';
-import { z } from 'zod';
+(function () {
+// Native Sidecar App Shim (replaces @modelcontextprotocol/ext-apps + zod)
+function applyDocumentTheme() {}
+function applyHostStyleVariables() {}
+const TOGGLE_PANE_SCHEMA = {};
+const app = {
+  ontoolinput: null,
+  ontoolresult: null,
+  onhostcontextchanged: null,
+  async connect() { return true; },
+  getHostCapabilities() {
+    return {
+      message: Boolean(window.sidecar && window.sidecar.agent && typeof window.sidecar.agent.sendMessage === 'function'),
+      updateModelContext: true,
+    };
+  },
+  getHostContext() { return {}; },
+  async callServerTool({ name, arguments: args }) {
+    const fetcher = window.sidecar && typeof window.sidecar.fetch === 'function'
+      ? window.sidecar.fetch.bind(window.sidecar)
+      : window.fetch.bind(window);
+    const resp = await fetcher('/api/tool', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name, arguments: args || {} }),
+    });
+    return resp.json();
+  },
+  async sendMessage(payload) {
+    const txt = (payload && Array.isArray(payload.content) && payload.content[0] && payload.content[0].text) || '';
+    if (window.sidecar && window.sidecar.agent && typeof window.sidecar.agent.sendMessage === 'function') {
+      return window.sidecar.agent.sendMessage(txt);
+    }
+    if (navigator.clipboard && txt) {
+      await navigator.clipboard.writeText(txt);
+      return true;
+    }
+    throw new Error('当前环境不支持直接发送消息');
+  },
+  async updateModelContext(payload) {
+    const txt = (payload && Array.isArray(payload.content) && payload.content[0] && payload.content[0].text) || '';
+    if (navigator.clipboard && txt) {
+      await navigator.clipboard.writeText(txt);
+      return true;
+    }
+    throw new Error('已不支持直接附加，请手动复制');
+  },
+  async request() {
+    return { isError: true };
+  },
+};
 
-const TOGGLE_PANE_SCHEMA = z.object({ isError: z.boolean().optional() }).passthrough();
-const app = new App({ name: 'Antigravity KB', version: '2.0.0' }, {});
 
 const state = {
   vaults: [],
@@ -774,3 +817,5 @@ async function bootstrap() {
 }
 
 bootstrap();
+
+})();

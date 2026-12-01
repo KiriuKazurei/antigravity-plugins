@@ -761,7 +761,7 @@ TOOLS = [
     {
         "name": "kb_open_panel",
         "title": "知识库",
-        "description": "在 Antigravity 右侧边栏或全局视图中打开轻量化 Markdown 知识库面板。",
+        "description": "返回原生右侧栏知识库 Sidecar 面板入口链接与当前 Vault 摘要。",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -770,9 +770,6 @@ TOOLS = [
                 "query": {"type": "string", "description": "可选：初始搜索关键词"},
                 "tag": {"type": "string", "description": "可选：初始标签过滤"},
             },
-        },
-        "_meta": {
-            "ui": {"resourceUri": KB_APP_URI},
         },
     },
     {
@@ -1048,7 +1045,10 @@ def handle_rpc_request(msg):
         try:
             payload = handler(arguments)
             if name == "kb_open_panel":
-                summary = f"已打开知识库「{payload.get('activeVault', {}).get('label', '个人知识库')}」，共 {payload.get('totalCount', 0)} 篇笔记。"
+                summary = (
+                    f"知识库「{payload.get('activeVault', {}).get('label', '个人知识库')}」共 {payload.get('totalCount', 0)} 篇笔记。\n"
+                    f"点击打开右侧栏原生面板：[知识库](sidecar://antigravity-kb/kb_panel/)"
+                )
                 text_out = summary
             else:
                 text_out = json.dumps(payload, ensure_ascii=False, indent=2)

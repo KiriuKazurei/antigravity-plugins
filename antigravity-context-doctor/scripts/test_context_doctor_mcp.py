@@ -23,31 +23,31 @@ class TestContextDoctorMcpApp(unittest.TestCase):
         cd_mcp.FALLBACK_CONFIG_PATH = self.old_fallback_cfg
         self.tmp.cleanup()
 
-    def test_initialize_and_resources(self):
+    def test_initialize_and_sidecar(self):
+        import json
+
         init = cd_mcp.handle_rpc_request({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
         caps = init["result"]["capabilities"]
         self.assertIn("tools", caps)
-        self.assertIn("resources", caps)
 
-        rread = cd_mcp.handle_rpc_request(
-            {
-                "jsonrpc": "2.0",
-                "id": 2,
-                "method": "resources/read",
-                "params": {"uri": "ui://context-doctor/app.html"},
-            }
+        sc_dir = os.path.join(
+            os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "sidecars", "context_doctor_panel"
         )
-        html = rread["result"]["contents"][0]["text"]
-        self.assertIn("<!doctype html>", html.lower())
-        self.assertGreater(len(html), 1000)
+        manifest_path = os.path.join(sc_dir, "sidecar.json")
+        self.assertTrue(os.path.isfile(manifest_path))
+        with open(manifest_path, "r", encoding="utf-8") as f:
+            sc = json.load(f)
+        self.assertTrue(sc.get("has_web_ui"))
+        views = (sc.get("ui_config") or {}).get("views") or []
+        self.assertTrue(any(v.get("entrypoint") == "SIDECAR_UI_ENTRYPOINT_AUX_PANE" for v in views))
+        self.assertTrue(os.path.isfile(os.path.join(sc_dir, "main.mjs")))
+        self.assertTrue(os.path.isfile(os.path.join(sc_dir, "app.js")))
 
     def test_tools_list_entrypoints(self):
         resp = cd_mcp.handle_rpc_request({"jsonrpc": "2.0", "id": 3, "method": "tools/list", "params": {}})
         tools = {t["name"]: t for t in resp["result"]["tools"]}
         self.assertIn("open_panel", tools)
-        meta = tools["open_panel"]["_meta"]
-        self.assertEqual(meta["ui"]["resourceUri"], "ui://context-doctor/app.html")
-        self.assertNotIn("com.google.antigravity/ui", meta)
+        self.assertNotIn("_meta", tools["open_panel"])
         self.assertEqual(tools["app_snapshot"]["_meta"]["ui"]["visibility"], ["app"])
 
     def test_open_snapshot_with_mocked_ls_rpc(self):

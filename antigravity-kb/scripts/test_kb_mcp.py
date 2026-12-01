@@ -34,23 +34,22 @@ class TestKbMcpApp(unittest.TestCase):
         resp = kb_mcp.handle_rpc_request({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}})
         tools = {t["name"]: t for t in resp["result"]["tools"]}
         self.assertIn("kb_open_panel", tools)
-        meta = tools["kb_open_panel"]["_meta"]
-        self.assertEqual(meta["ui"]["resourceUri"], "ui://kb/app.html")
+        self.assertNotIn("_meta", tools["kb_open_panel"])
         self.assertEqual(tools["kb_app_save_note"]["_meta"]["ui"]["visibility"], ["app"])
 
-    def test_resources_list_and_read(self):
-        rlist = kb_mcp.handle_rpc_request({"jsonrpc": "2.0", "id": 3, "method": "resources/list", "params": {}})
-        resources = rlist["result"]["resources"]
-        self.assertEqual(resources[0]["uri"], "ui://kb/app.html")
-        self.assertEqual(resources[0]["mimeType"], "text/html;profile=mcp-app")
+    def test_sidecar_manifest_and_assets(self):
+        import json
 
-        rread = kb_mcp.handle_rpc_request(
-            {"jsonrpc": "2.0", "id": 4, "method": "resources/read", "params": {"uri": "ui://kb/app.html"}}
-        )
-        self.assertIn("contents", rread["result"])
-        html = rread["result"]["contents"][0]["text"]
-        self.assertIn("<!doctype html>", html.lower())
-        self.assertGreater(len(html), 1000)
+        sc_dir = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "sidecars", "kb_panel")
+        manifest_path = os.path.join(sc_dir, "sidecar.json")
+        self.assertTrue(os.path.isfile(manifest_path))
+        with open(manifest_path, "r", encoding="utf-8") as f:
+            sc = json.load(f)
+        self.assertTrue(sc.get("has_web_ui"))
+        views = (sc.get("ui_config") or {}).get("views") or []
+        self.assertTrue(any(v.get("entrypoint") == "SIDECAR_UI_ENTRYPOINT_AUX_PANE" for v in views))
+        self.assertTrue(os.path.isfile(os.path.join(sc_dir, "main.mjs")))
+        self.assertTrue(os.path.isfile(os.path.join(sc_dir, "app.js")))
 
     def test_open_panel_and_crud_flow(self):
         saved = kb_mcp.handle_rpc_request(

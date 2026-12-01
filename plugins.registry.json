@@ -8,14 +8,8 @@
   "plugins": [
     {
       "dir": "antigravity-kb",
-      "kind": "hybrid",
-      "needsHostLoader": true,
-      "mcp": {
-        "serverKey": "kb",
-        "script": "scripts/kb_mcp.py",
-        "resourceUri": "ui://kb/app.html",
-        "entrypoints": []
-      }
+      "kind": "sidecar-mcp",
+      "needsHostLoader": false
     },
     {
       "dir": "antigravity-memory",
@@ -24,14 +18,8 @@
     },
     {
       "dir": "antigravity-context-doctor",
-      "kind": "hybrid",
-      "needsHostLoader": true,
-      "mcp": {
-        "serverKey": "context-doctor",
-        "script": "scripts/context_doctor_mcp.py",
-        "resourceUri": "ui://context-doctor/app.html",
-        "entrypoints": []
-      }
+      "kind": "sidecar-mcp",
+      "needsHostLoader": false
     },
     {
       "dir": "antigravity-snippets",

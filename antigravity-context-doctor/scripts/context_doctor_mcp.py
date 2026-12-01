@@ -798,16 +798,13 @@ def tool_cd_app_save_prefs(args):
 TOOLS = [
     {
         "name": "open_panel",
-        "title": "上下文交接沙箱",
-        "description": "按需异步打开上下文交接 MCP App 沙箱面板（仅用于交接 Prompt 附加/发送；日常上下文洞察由本地侧栏 0ms 秒开承载）。",
+        "title": "上下文洞察",
+        "description": "返回原生右侧栏上下文洞察 Sidecar 面板入口链接与当前会话健康摘要。",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "cascade_id": {"type": "string", "description": "可选：指定查看的会话 ID"},
             },
-        },
-        "_meta": {
-            "ui": {"resourceUri": CD_APP_URI},
         },
     },
     {
@@ -875,7 +872,7 @@ def handle_rpc_request(msg):
                     "tools": {"listChanged": False},
                     "resources": {"subscribe": False, "listChanged": False},
                 },
-                "serverInfo": {"name": "antigravity-context-doctor", "version": "2.0.0"},
+                "serverInfo": {"name": "antigravity-context-doctor", "version": "3.0.0"},
             },
         }
     if method == "ping":
@@ -955,7 +952,11 @@ def handle_rpc_request(msg):
             payload = handler(arguments)
             if name == "open_panel":
                 a = payload.get("active", {})
-                text_out = f"已打开上下文洞察面板：{a.get('title', '当前会话')}，窗口占用 {a.get('occupancyPct', 0)}%，缓存命中率 {a.get('cacheHitPct', 0)}%。"
+                text_out = (
+                    f"上下文洞察面板已就绪：{a.get('title', '当前会话')}，窗口占用 {a.get('occupancyPct', 0)}%，"
+                    f"缓存命中率 {a.get('cacheHitPct', 0)}%。\n"
+                    "点击打开原生右侧栏面板：[上下文洞察](sidecar://antigravity-context-doctor/context_doctor_panel/)"
+                )
             else:
                 text_out = json.dumps(payload, ensure_ascii=False, indent=2)
             result_obj = {

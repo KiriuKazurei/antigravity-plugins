@@ -8,20 +8,6 @@ const repoRoot = path.resolve(__dirname, '..', '..');
 
 const APPS = [
   {
-    name: 'antigravity-kb',
-    title: 'Antigravity 知识库',
-    entryJs: path.join(repoRoot, 'antigravity-kb', 'app', 'src', 'main.js'),
-    entryCss: path.join(repoRoot, 'antigravity-kb', 'app', 'src', 'styles.css'),
-    outHtml: path.join(repoRoot, 'antigravity-kb', 'app', 'dist', 'app.html'),
-  },
-  {
-    name: 'antigravity-context-doctor',
-    title: 'Antigravity 上下文洞察',
-    entryJs: path.join(repoRoot, 'antigravity-context-doctor', 'app', 'src', 'main.js'),
-    entryCss: path.join(repoRoot, 'antigravity-context-doctor', 'app', 'src', 'styles.css'),
-    outHtml: path.join(repoRoot, 'antigravity-context-doctor', 'app', 'dist', 'app.html'),
-  },
-  {
     name: 'antigravity-snippets',
     title: 'Antigravity Prompt 模板库',
     entryJs: path.join(repoRoot, 'antigravity-snippets', 'app', 'src', 'main.js'),
