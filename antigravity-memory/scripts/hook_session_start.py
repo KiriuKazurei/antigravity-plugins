@@ -1,8 +1,7 @@
 """
 SessionStart hook for antigravity-memory:
-1. 执行 plugin_host 宿主自愈检查（与其他 hybrid 插件一致）
-2. 注入当前工作区/全局核心长期记忆、高危避坑摘要与活跃 RP 档案摘要
-始终输出合法 JSON 并以退出码 0 结束，绝不阻塞会话。
+注入当前工作区/全局核心长期记忆、高危避坑摘要与活跃 RP 档案摘要。
+纯原生 Sidecar + MCP 架构（零 app.asar 补丁），始终输出合法 JSON 并以退出码 0 结束。
 """
 
 import json
@@ -32,15 +31,6 @@ def main():
     out = {}
 
     try:
-        import plugin_host
-
-        heal_res = plugin_host.run_session_hook()
-        if isinstance(heal_res, dict):
-            out.update(heal_res)
-    except Exception:
-        pass
-
-    try:
         import memory_core
 
         ws_list = payload.get("workspacePaths") if isinstance(payload.get("workspacePaths"), list) else []
@@ -48,9 +38,7 @@ def main():
         store = memory_core.MemoryStore(readonly_fast=True)
         summary = store.build_session_start_context(workspace=workspace)
         if summary:
-            steps = out.get("injectSteps") if isinstance(out.get("injectSteps"), list) else []
-            steps.append({"systemMessage": {"systemMessage": summary}})
-            out["injectSteps"] = steps
+            out["injectSteps"] = [{"systemMessage": {"systemMessage": summary}}]
     except Exception as exc:
         try:
             log_path = os.path.join(os.path.dirname(SCRIPT_DIR), "runtime", "heal.log")

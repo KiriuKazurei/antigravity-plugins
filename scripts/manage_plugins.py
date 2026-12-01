@@ -550,9 +550,9 @@ def cmd_test(plugins):
     ran = 0
     failed = 0
 
-    print("\n=== 2. 运行 MCP App Python 单元测试 ===")
+    print("\n=== 2. 运行 MCP / Sidecar Python 单元测试 ===")
     for p in plugins:
-        if not p.get("mcp"):
+        if not p.get("mcp") and p["kind"] != "sidecar-mcp":
             continue
         sdir = os.path.join(p["path"], "scripts")
         if not os.path.isdir(sdir):

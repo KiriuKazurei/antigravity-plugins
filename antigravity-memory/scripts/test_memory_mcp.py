@@ -133,7 +133,24 @@ class TestAntigravityMemory(unittest.TestCase):
             {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2024-11-05"}}
         )
         self.assertIn("tools", init["result"]["capabilities"])
-        self.assertIn("resources", init["result"]["capabilities"])
+
+        panel_resp = memory_mcp.handle_rpc_request(
+            {"jsonrpc": "2.0", "id": 11, "method": "tools/call", "params": {"name": "mem_open_panel", "arguments": {}}}
+        )
+        self.assertFalse(panel_resp["result"]["isError"])
+        self.assertEqual(
+            panel_resp["result"]["structuredContent"]["panelUrl"],
+            "sidecar://antigravity-memory/memory_panel/",
+        )
+
+        # 验证原生 Sidecar 清单结构
+        sidecar_manifest = os.path.join(PLUGIN_DIR, "sidecars", "memory_panel", "sidecar.json")
+        self.assertTrue(os.path.isfile(sidecar_manifest))
+        with open(sidecar_manifest, "r", encoding="utf-8") as f:
+            sc = json.load(f)
+        self.assertTrue(sc.get("has_web_ui"))
+        views = (sc.get("ui_config") or {}).get("views") or []
+        self.assertTrue(any(v.get("entrypoint") == "SIDECAR_UI_ENTRYPOINT_AUX_PANE" for v in views))
 
         add_resp = memory_mcp.handle_rpc_request(
             {

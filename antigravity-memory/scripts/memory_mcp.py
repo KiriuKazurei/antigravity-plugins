@@ -1,9 +1,10 @@
 """
 Antigravity 长期与犯错记忆库 MCP Server (stdio JSON-RPC 2.0)
 零第三方依赖（纯 Python 标准库），复用 memory_core.py。
+UI 面板已全面升级为 Antigravity 原生 Sidecar（sidecars/memory_panel/，sidecar://antigravity-memory/memory_panel/）。
 
 提供工具：
-- mem_open_panel     : 打开记忆库可视化面板（MCP App 资源 ui://memory/app.html）
+- mem_open_panel     : 返回记忆库统计概览与原生 Sidecar 面板打开链接
 - mem_search         : 混合 RAG 检索长期记忆、犯错记忆与 RP 剧情记忆
 - mem_add            : 新增长期记忆、犯错记忆或 RP 记忆
 - mem_update         : 更新已有记忆内容、状态、置顶或追加复盘
@@ -18,35 +19,13 @@ import os
 import sys
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
-PLUGIN_DIR = os.path.dirname(SCRIPT_DIR)
 if SCRIPT_DIR not in sys.path:
     sys.path.insert(0, SCRIPT_DIR)
 
 import memory_core  # noqa: E402
 
 SUPPORTED_PROTOCOLS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
-MEMORY_APP_URI = "ui://memory/app.html"
-MEMORY_APP_MIME = "text/html;profile=mcp-app"
-MEMORY_APP_HTML_PATH = os.path.join(PLUGIN_DIR, "app", "dist", "app.html")
-FALLBACK_APP_HTML_PATH = os.path.join(
-    os.path.expanduser("~"),
-    ".gemini",
-    "config",
-    "plugins",
-    "antigravity-memory",
-    "app",
-    "dist",
-    "app.html",
-)
-
-
-def load_memory_app_html():
-    for path in (MEMORY_APP_HTML_PATH, FALLBACK_APP_HTML_PATH):
-        if path and os.path.isfile(path):
-            with open(path, "r", encoding="utf-8") as f:
-                return f.read()
-    raise FileNotFoundError(f"未找到打包后的 app.html: {MEMORY_APP_HTML_PATH}")
-
+SIDECAR_PANEL_URL = "sidecar://antigravity-memory/memory_panel/"
 
 _STORE_SINGLETON = None
 
@@ -65,12 +44,12 @@ def _store():
 def tool_mem_open_panel(args):
     store = _store()
     cfg = memory_core.load_config()
-    listed = store.list_memories(limit=100)
+    listed = store.list_memories(limit=50)
     rp = store.manage_rp_profile("list")
     return {
+        "panelUrl": SIDECAR_PANEL_URL,
         "memoryRoot": store.root,
-        "config": cfg,
-        "items": listed["items"],
+        "activeRpProfile": cfg.get("activeRpProfile") or "",
         "stats": listed["stats"],
         "rp": rp,
     }
@@ -188,22 +167,11 @@ def tool_mem_rp_profile(args):
     )
 
 
-def tool_mem_app_state(args):
-    return memory_core.dispatch_bridge_rpc("get_state", args)
-
-
-def tool_mem_app_save_cfg(args):
-    return memory_core.dispatch_bridge_rpc("save_config", args)
-
-
 TOOLS = [
     {
         "name": "mem_open_panel",
-        "description": "打开 Antigravity 长期记忆与犯错记忆库可视化面板，查看/管理习惯记忆、避坑记忆与 RP 档案。",
+        "description": "获取记忆库统计概览与原生右侧栏 Sidecar 面板打开链接（sidecar://antigravity-memory/memory_panel/）。",
         "inputSchema": {"type": "object", "properties": {}},
-        "_meta": {
-            "ui": {"resourceUri": MEMORY_APP_URI},
-        },
     },
     {
         "name": "mem_search",
@@ -249,7 +217,7 @@ TOOLS = [
     },
     {
         "name": "mem_update",
-        "description": "更新已有记忆的内容、标签、置信度、置顶状态、将 candidate 转正为 active，或追加复盘内容。",
+        "description": "更新已有记忆的内容、类型、标签、置信度、置顶状态、将 candidate 转正为 active，或追加复盘内容。",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -322,18 +290,6 @@ TOOLS = [
             "required": ["action"],
         },
     },
-    {
-        "name": "mem_app_state",
-        "description": "App-only: 读取记忆库完整状态与配置。",
-        "inputSchema": {"type": "object", "properties": {}},
-        "_meta": {"ui": {"visibility": ["app"]}},
-    },
-    {
-        "name": "mem_app_save_cfg",
-        "description": "App-only: 保存记忆库配置（唤醒阈值、RP 激活与可选 Embedding）。",
-        "inputSchema": {"type": "object", "properties": {"config": {"type": "object"}}},
-        "_meta": {"ui": {"visibility": ["app"]}},
-    },
 ]
 
 TOOL_HANDLERS = {
@@ -345,8 +301,6 @@ TOOL_HANDLERS = {
     "mem_list": tool_mem_list,
     "mem_suggest_agents": tool_mem_suggest_agents,
     "mem_rp_profile": tool_mem_rp_profile,
-    "mem_app_state": tool_mem_app_state,
-    "mem_app_save_cfg": tool_mem_app_save_cfg,
 }
 
 
@@ -370,59 +324,12 @@ def handle_rpc_request(msg):
                 "protocolVersion": proto,
                 "capabilities": {
                     "tools": {"listChanged": False},
-                    "resources": {"subscribe": False, "listChanged": False},
                 },
-                "serverInfo": {"name": "antigravity-memory", "version": "1.0.0"},
+                "serverInfo": {"name": "antigravity-memory", "version": "2.0.0"},
             },
         }
     if method == "ping":
         return {"jsonrpc": "2.0", "id": msg_id, "result": {}}
-    if method == "resources/list":
-        return {
-            "jsonrpc": "2.0",
-            "id": msg_id,
-            "result": {
-                "resources": [
-                    {
-                        "uri": MEMORY_APP_URI,
-                        "name": "Antigravity 记忆库",
-                        "description": "Antigravity 长期记忆、犯错记忆与 RP 剧情档案可视化管理面板",
-                        "mimeType": MEMORY_APP_MIME,
-                        "_meta": {"ui": {"prefersBorder": False}},
-                    }
-                ]
-            },
-        }
-    if method == "resources/read":
-        uri = params.get("uri")
-        if uri != MEMORY_APP_URI:
-            return {
-                "jsonrpc": "2.0",
-                "id": msg_id,
-                "error": {"code": -32002, "message": f"Resource not found: {uri}"},
-            }
-        try:
-            html = load_memory_app_html()
-            return {
-                "jsonrpc": "2.0",
-                "id": msg_id,
-                "result": {
-                    "contents": [
-                        {
-                            "uri": MEMORY_APP_URI,
-                            "mimeType": MEMORY_APP_MIME,
-                            "text": html,
-                            "_meta": {"ui": {"prefersBorder": False}},
-                        }
-                    ]
-                },
-            }
-        except Exception as exc:
-            return {
-                "jsonrpc": "2.0",
-                "id": msg_id,
-                "error": {"code": -32603, "message": f"读取记忆库 UI 失败: {exc}"},
-            }
     if method == "tools/list":
         return {"jsonrpc": "2.0", "id": msg_id, "result": {"tools": TOOLS}}
     if method == "tools/call":
@@ -453,9 +360,9 @@ def handle_rpc_request(msg):
             if name == "mem_open_panel":
                 st = payload.get("stats", {})
                 text_out = (
-                    f"已打开记忆库（长期 {st.get('long_term', 0)} 条 / "
-                    f"犯错避坑 {st.get('mistake', 0)} 条 / RP {st.get('rp', 0)} 条 / "
-                    f"待确认 {st.get('candidate', 0)} 条）。"
+                    f"记忆库概览：长期 {st.get('long_term', 0)} 条 / 犯错避坑 {st.get('mistake', 0)} 条 / "
+                    f"RP {st.get('rp', 0)} 条 / 待确认 {st.get('candidate', 0)} 条。\n"
+                    f"点击打开右侧栏原生面板：[记忆库]({SIDECAR_PANEL_URL})"
                 )
             else:
                 text_out = json.dumps(payload, ensure_ascii=False, indent=2)
@@ -484,7 +391,6 @@ def handle_rpc_request(msg):
 
 
 def main():
-    # 按需延迟初始化目录与 SQLite，缩短 MCP Server 冷启动时间
     if hasattr(sys.stdin, "reconfigure"):
         sys.stdin.reconfigure(encoding="utf-8", errors="replace")
     if hasattr(sys.stdout, "reconfigure"):

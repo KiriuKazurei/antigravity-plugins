@@ -5,7 +5,7 @@ description: 管理与检索 Antigravity 长期记忆（开发习惯、架构偏
 
 # Antigravity 长期与犯错记忆库使用指南
 
-本插件以 `~/.gemini/memory/` 下的 Markdown（YAML Frontmatter）作为可读真相源，配合 SQLite FTS5 + BM25 + 中英文 2-gram + 报错指纹加权（及可选 Embedding API）实现毫秒级本地 RAG 检索与生命周期自动唤醒，并与右侧边栏 UI（`Alt+M`）共享数据。
+本插件以 `~/.gemini/memory/` 下的 Markdown（YAML Frontmatter）作为可读真相源，配合 SQLite FTS5 + BM25 + 中英文 2-gram + 报错指纹加权（及可选 Embedding API）实现毫秒级本地 RAG 检索与生命周期自动唤醒，并通过 Antigravity 原生 Sidecar 右侧栏面板（`+ > 记忆库` 或 `[记忆库](sidecar://antigravity-memory/memory_panel/)`）提供可视化管理。
 
 ## 可用 MCP 工具
 

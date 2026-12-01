@@ -1,13 +1,9 @@
 {
   "name": "antigravity-memory",
   "displayName": "Antigravity 长期与犯错记忆库",
-  "version": "1.0.0",
-  "description": "面向 Antigravity 的双类持久化记忆插件：记录用户开发/沟通/架构习惯（支持生成 AGENTS.md 改进建议与 RP 剧情档案）与开发犯错避坑记忆，通过本地混合 RAG 与生命周期 Hooks 自动关联唤醒。",
+  "version": "2.0.0",
+  "description": "面向 Antigravity 的零补丁原生 Sidecar 双类持久化记忆插件：记录用户开发/沟通/架构习惯（支持生成 AGENTS.md 改进建议与 RP 剧情档案）与开发犯错避坑记忆，通过本地混合 RAG 与生命周期 Hooks 自动关联唤醒。",
   "author": "Antigravity Community",
-  "uiScripts": [
-    "runtime/sidebarDock.js",
-    "runtime/memory.js"
-  ],
   "suggestedPrompts": [
     "把刚才排查纠正的这个坑沉淀到犯错记忆库里",
     "根据我的长期习惯与高频犯错记录，生成一份 AGENTS.md 改进建议草稿",
