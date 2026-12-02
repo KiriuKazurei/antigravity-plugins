@@ -63,7 +63,7 @@ const CAT_META = {
 
 const state = {
   snapshot: null,
-  activeTab: 'handoff', // handoff | overview | hitters | fleet | global
+  activeTab: 'overview', // overview | hitters | fleet | global | handoff
   selectedCascadeId: '',
   treemapMode: 'window', // window | used
   catFilter: 'all',
@@ -120,85 +120,25 @@ function getTreemapHeight(itemCount, width) {
   return Math.min(276, base + (itemCount - 3) * 20);
 }
 
-function normalizeTreemapWeights(sortedItems) {
-  const n = sortedItems.length;
-  if (!n) return [];
-  const totalVal = sortedItems.reduce((acc, it) => acc + it.value, 0) || 1;
-  if (n === 1) {
-    return sortedItems.map((it) => ({ ...it, layoutWeight: 1, pct: 100 }));
-  }
-
-  // 当「剩余空间」占比极大时，限制其最大视觉占比，确保已用分类块始终有充足的可见与可点击区域
-  const remItem = sortedItems.find((it) => it.isRemaining);
-  const usedItems = sortedItems.filter((it) => !it.isRemaining);
-  const itemsWithPct = sortedItems.map((it) => ({
-    ...it,
-    pct: Number(((it.value / totalVal) * 100).toFixed(1)),
-  }));
-
-  if (remItem && usedItems.length > 0) {
-    const rawRemShare = remItem.value / totalVal;
-    const maxRemShare = Math.max(0.5, 0.72 - Math.max(0, usedItems.length - 1) * 0.045);
-    const remShare = Math.min(rawRemShare, maxRemShare);
-    const usedBudget = Math.max(0.28, 1 - remShare);
-    const usedTotal = usedItems.reduce((acc, it) => acc + it.value, 0) || 1;
-    // 每个已用分类保底视觉权重，避免 200:1 悬殊比例下小块被压成 2px 不可见细条
-    const minEachUsed = Math.min(usedBudget / (usedItems.length * 1.45), 0.12);
-    const rawUsedWeights = usedItems.map((it) => Math.max(minEachUsed, (it.value / usedTotal) * usedBudget));
-    const sumUsedW = rawUsedWeights.reduce((a, b) => a + b, 0) || 1;
-    const scaleUsed = usedBudget / sumUsedW;
-
-    let uIdx = 0;
-    return itemsWithPct.map((it) => {
-      if (it.isRemaining) return { ...it, layoutWeight: remShare };
-      const w = rawUsedWeights[uIdx++] * scaleUsed;
-      return { ...it, layoutWeight: w };
-    });
-  }
-
-  const minShare = Math.min(0.095, 0.48 / n);
-  const rawWeights = itemsWithPct.map((it) => Math.max(minShare, it.value / totalVal));
-  const sumW = rawWeights.reduce((a, b) => a + b, 0) || 1;
-  return itemsWithPct.map((it, idx) => ({ ...it, layoutWeight: rawWeights[idx] / sumW }));
-}
-
-function squarifyWorst(rowAreas, shortSide) {
-  if (!rowAreas.length || shortSide <= 0) return Infinity;
-  const s = rowAreas.reduce((a, b) => a + b, 0);
-  const rMax = Math.max(...rowAreas);
-  const rMin = Math.min(...rowAreas);
-  if (s <= 0 || rMin <= 0) return Infinity;
-  const s2 = s * s;
-  const w2 = shortSide * shortSide;
-  return Math.max((w2 * rMax) / s2, s2 / (w2 * rMin));
-}
-
-function computeTreemap(items, containerW = 420, containerH = 192) {
-  const valid = items.filter((it) => it.value > 0).sort((a, b) => b.value - a.value);
-  if (!valid.length) return [];
-
-  const W = Math.max(200, Number(containerW) || 420);
-  const H = Math.max(140, Number(containerH) || 192);
-  const weighted = normalizeTreemapWeights(valid);
-  const totalWeight = weighted.reduce((acc, it) => acc + it.layoutWeight, 0) || 1;
-  const totalArea = W * H;
-
-  const queue = weighted.map((it) => ({
+function squarifyLayoutRect(weightedItems, x0, y0, width, height) {
+  const tiles = [];
+  if (!weightedItems.length || width <= 0 || height <= 0) return tiles;
+  const totalWeight = weightedItems.reduce((acc, it) => acc + it.layoutWeight, 0) || 1;
+  const totalArea = width * height;
+  const queue = weightedItems.map((it) => ({
     ...it,
     area: (it.layoutWeight / totalWeight) * totalArea,
   }));
 
-  const tiles = [];
-  let rx = 0;
-  let ry = 0;
-  let rw = W;
-  let rh = H;
+  let rx = x0;
+  let ry = y0;
+  let rw = width;
+  let rh = height;
 
   const layoutRow = (row) => {
     const rowArea = row.reduce((acc, it) => acc + it.area, 0);
     if (rowArea <= 0 || rw <= 0 || rh <= 0) return;
     if (rw >= rh) {
-      // 沿左侧放一竖列，宽 = rowArea / rh
       const colW = Math.min(rw, rowArea / rh);
       let cy = ry;
       for (let i = 0; i < row.length; i++) {
@@ -208,9 +148,8 @@ function computeTreemap(items, containerW = 420, containerH = 192) {
         cy += th;
       }
       rx += colW;
-      rw = Math.max(0, W - rx);
+      rw = Math.max(0, x0 + width - rx);
     } else {
-      // 沿顶部放一横行，高 = rowArea / rw
       const rowH = Math.min(rh, rowArea / rw);
       let cx = rx;
       for (let i = 0; i < row.length; i++) {
@@ -220,7 +159,7 @@ function computeTreemap(items, containerW = 420, containerH = 192) {
         cx += tw;
       }
       ry += rowH;
-      rh = Math.max(0, H - ry);
+      rh = Math.max(0, y0 + height - ry);
     }
   };
 
@@ -242,24 +181,83 @@ function computeTreemap(items, containerW = 420, containerH = 192) {
     }
   }
   if (row.length) layoutRow(row);
+  return tiles;
+}
 
-  return tiles.map((t) => {
-    const pxX = Math.max(0, Math.min(W, t.pxX));
-    const pxY = Math.max(0, Math.min(H, t.pxY));
-    const pxW = Math.max(0, Math.min(W - pxX, t.pxW));
-    const pxH = Math.max(0, Math.min(H - pxY, t.pxH));
-    return {
-      ...t,
-      pxW,
-      pxH,
-      x: (pxX / W) * 100,
-      y: (pxY / H) * 100,
-      w: (pxW / W) * 100,
-      h: (pxH / H) * 100,
-      isCompact: pxH < 48,
-      isNarrow: pxW < 88,
-    };
-  });
+function computeTreemap(items, containerW = 420, containerH = 216) {
+  const valid = items.filter((it) => it.value > 0);
+  if (!valid.length) return [];
+
+  const W = Math.max(220, Number(containerW) || 420);
+  const H = Math.max(168, Number(containerH) || 216);
+  const totalVal = valid.reduce((acc, it) => acc + it.value, 0) || 1;
+
+  const remItem = valid.find((it) => it.isRemaining);
+  const usedItems = valid
+    .filter((it) => !it.isRemaining)
+    .sort((a, b) => b.value - a.value)
+    .map((it) => ({
+      ...it,
+      pct: Number(((it.value / totalVal) * 100).toFixed(1)),
+    }));
+
+  const toResult = (pxTiles) =>
+    pxTiles.map((t) => {
+      const pxX = Math.max(0, Math.min(W, t.pxX));
+      const pxY = Math.max(0, Math.min(H, t.pxY));
+      const pxW = Math.max(0, Math.min(W - pxX, t.pxW));
+      const pxH = Math.max(0, Math.min(H - pxY, t.pxH));
+      return {
+        ...t,
+        pxW,
+        pxH,
+        x: (pxX / W) * 100,
+        y: (pxY / H) * 100,
+        w: (pxW / W) * 100,
+        h: (pxH / H) * 100,
+        isCompact: pxH < 48,
+        isNarrow: pxW < 88,
+        isTiny: pxW < 42 || pxH < 24,
+      };
+    });
+
+  if (!usedItems.length && remItem) {
+    return toResult([{ ...remItem, pct: 100, pxX: 0, pxY: 0, pxW: W, pxH: H }]);
+  }
+
+  // 幂次压缩 + 温和保底面积：让大/中/小分类在宽和高两个维度上自然错落拉开层次，避免死板等宽
+  const powVals = usedItems.map((it) => Math.pow(Math.max(1, it.value), 0.62));
+  const powSum = powVals.reduce((s, v) => s + v, 0) || 1;
+  const minShare = usedItems.length > 1 ? Math.min(0.065, 0.30 / usedItems.length) : 1;
+  const weightedUsed = usedItems.map((it, idx) => ({
+    ...it,
+    layoutWeight: Math.max(powSum * minShare, powVals[idx]),
+  }));
+
+  // 已用占比模式（无剩余空间）：全宽 2D Squarified Treemap
+  if (!remItem) {
+    return toResult(squarifyLayoutRect(weightedUsed, 0, 0, W, H));
+  }
+
+  // 窗口占比模式：固定「左占用、右剩余」
+  const usedTotal = usedItems.reduce((acc, it) => acc + it.value, 0);
+  const occRatio = Math.max(0, Math.min(1, usedTotal / totalVal));
+  const minUsedShare =
+    usedItems.length >= 5 ? 0.58 : usedItems.length >= 3 ? 0.52 : usedItems.length === 2 ? 0.44 : 0.32;
+  const usedShare = Math.min(0.88, Math.max(occRatio, minUsedShare));
+  const usedPxW = W * usedShare;
+  const freePxW = Math.max(0, W - usedPxW);
+
+  const usedTiles = squarifyLayoutRect(weightedUsed, 0, 0, usedPxW, H);
+  const freeTile = {
+    ...remItem,
+    pct: Number(((remItem.value / totalVal) * 100).toFixed(1)),
+    pxX: usedPxW,
+    pxY: 0,
+    pxW: freePxW,
+    pxH: H,
+  };
+  return toResult([...usedTiles, freeTile]);
 }
 
 function renderTrendSvg(trend) {
@@ -352,22 +350,22 @@ function buildTreemapHtml(a) {
       color: meta.color,
       value: Number(cats[key] || 0),
     }))
-    .filter((it) => it.value > 0);
+    .filter((it) => it.value > 0)
+    .sort((a, b) => b.value - a.value);
 
   const remaining = Math.max(0, (a.windowLimit || 0) - (a.latestContextTokens || 0));
   const mapItems =
     state.treemapMode === 'window' && remaining > 0
       ? [...usedItems, { key: 'remaining', label: '剩余空间', color: 'var(--border)', value: remaining, isRemaining: true }]
       : usedItems;
-  const treemapW = Math.max(200, state.treemapWidth || 420);
+  const treemapW = Math.max(220, state.treemapWidth || 420);
   const treemapH = getTreemapHeight(mapItems.length, treemapW);
   const tiles = computeTreemap(mapItems, treemapW, treemapH);
   const tilesHtml = tiles
     .map(
       (t) => `<div class="cd-tile-slot" style="left:${t.x.toFixed(3)}%;top:${t.y.toFixed(3)}%;width:${t.w.toFixed(3)}%;height:${t.h.toFixed(3)}%">
         <button type="button" class="cd-tile ${t.isRemaining ? 'remaining' : ''} ${t.isCompact ? 'compact' : ''} ${t.isNarrow ? 'narrow' : ''} ${state.catFilter === t.key ? 'active' : ''}" style="--tile-color:${t.color}" title="${escapeHtml(t.label)} · ${fmtTokens(t.value)} (${t.pct}%)" ${t.isRemaining ? 'disabled' : `data-cat="${t.key}"`}>
-          <strong>${escapeHtml(t.label)}</strong>
-          <span>${fmtTokens(t.value)}</span>
+          ${t.isTiny ? '' : `<strong>${escapeHtml(t.label)}</strong><span>${t.isRemaining ? `${fmtTokens(t.value)} · ${Math.round(t.pct)}%` : fmtTokens(t.value)}</span>`}
         </button>
       </div>`
     )
