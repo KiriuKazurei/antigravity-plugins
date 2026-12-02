@@ -63,7 +63,9 @@ DEFAULT_PREFS = {
 }
 
 MODEL_LIMIT_RULES = [
-    (r"gemini.*(2\.5|3|4|pro|flash|neon)", 1000000),
+    (r"gemini.*(2\.5|3|4|pro|flash|neon|hydrogen)", 1000000),
+    (r"model_placeholder_m\d+", 1000000),
+    (r"claude.*1m", 1000000),
     (r"claude.*(3\.5|3\.7|4|sonnet|opus|haiku)", 200000),
     (r"gpt-5|gpt-6|o3|o4", 400000),
     (r"gpt-4o|gpt-4\.1", 128000),
