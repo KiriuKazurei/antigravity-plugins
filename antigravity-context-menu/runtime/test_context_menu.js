@@ -306,4 +306,131 @@ test('moduleMatchesZone & applyPlacementFolding: enforces zone scoping and folds
   assert.deepStrictEqual(sbItems.map((i) => i.id), ['s1']);
 });
 
+test('stripAcceleratorMnemonic & detectCanonicalEditAction: handles mnemonics, roles, ids and zh variants', () => {
+  assert.strictEqual(ctxMenu.stripAcceleratorMnemonic('&Paste'), 'Paste');
+  assert.strictEqual(ctxMenu.stripAcceleratorMnemonic('Cu&t'), 'Cut');
+  assert.strictEqual(ctxMenu.stripAcceleratorMnemonic('Save && Exit'), 'Save & Exit');
+
+  assert.strictEqual(ctxMenu.detectCanonicalEditAction({ id: 'paste', label: 'Paste' }), 'paste');
+  assert.strictEqual(ctxMenu.detectCanonicalEditAction({ role: 'paste', label: '&Paste' }), 'paste');
+  assert.strictEqual(ctxMenu.detectCanonicalEditAction({ id: 'custom', label: '黏贴' }), 'paste');
+  assert.strictEqual(ctxMenu.detectCanonicalEditAction({ id: 'edit-paste', label: '粘贴' }), 'paste');
+  assert.strictEqual(ctxMenu.detectCanonicalEditAction({ id: 'paste-plain', label: 'Paste and Match Style' }), null);
+  assert.strictEqual(ctxMenu.detectCanonicalEditAction({ id: 'edit-cut', label: '剪切' }), 'cut');
+  assert.strictEqual(ctxMenu.detectCanonicalEditAction({ id: 'edit-copy', label: '复制' }), 'copy');
+  assert.strictEqual(ctxMenu.detectCanonicalEditAction({ role: 'selectAll', label: 'Select &All' }), 'select-all');
+  assert.strictEqual(ctxMenu.detectCanonicalEditAction({ id: 'paste', label: 'Paste', visible: false }), null);
+});
+
+test('inspectNativeMenuItems & convertNativeMenuItems: detects all edit actions and skips hidden items', () => {
+  const native = [
+    { id: 'cut', label: 'Cu&t', enabled: false },
+    { id: 'copy', label: '&Copy' },
+    { id: 'paste', label: '&Paste', role: 'paste' },
+    { id: 'select-all', label: 'Select &All' },
+    { id: 'hidden-item', label: 'Hidden', visible: false },
+  ];
+  const flags = ctxMenu.inspectNativeMenuItems(native);
+  assert.deepStrictEqual(flags, {
+    hasCopy: true,
+    hasCut: true,
+    hasPaste: true,
+    hasSelectAll: true,
+  });
+
+  const converted = ctxMenu.convertNativeMenuItems(native, () => {}, (lbl) => ({
+    Cut: '剪切',
+    Copy: '复制',
+    Paste: '粘贴',
+    'Select All': '全选',
+  }[lbl] || lbl));
+  assert.strictEqual(converted.length, 4);
+  assert.strictEqual(converted[0].disabled, true);
+  assert.deepStrictEqual(converted.map((i) => i.label), ['剪切', '复制', '粘贴', '全选']);
+});
+
+test('mergeNativeAndExtensionItems & dedupeMenuItems: prevents duplicate Paste/Cut/Copy/SelectAll', () => {
+  const nativeConverted = [
+    { id: 'native:cut', nativeId: 'cut', label: '剪切' },
+    { id: 'native:copy', nativeId: 'copy', label: '复制' },
+    { id: 'native:paste', nativeId: 'paste', label: '粘贴' },
+    { id: 'native:paste-plain', nativeId: 'paste-plain', label: '粘贴并匹配样式' },
+    { id: 'native:select-all', nativeId: 'select-all', label: '全选' },
+  ];
+  // 模拟即使扩展层仍意外产出重复基础编辑项，合并后也绝不会出现两个粘贴
+  const extItems = [
+    { id: 'edit-copy', label: '复制' },
+    { id: 'edit-cut', label: '剪切' },
+    { id: 'edit-paste', label: '粘贴' },
+    { id: 'edit-paste-dup', label: '黏贴' },
+    { id: 'edit-select-all', label: '全选' },
+    { type: 'separator' },
+    { id: 'ctx-open-settings', label: '自定义右键菜单…' },
+  ];
+
+  const merged = ctxMenu.mergeNativeAndExtensionItems(nativeConverted, extItems);
+  const labels = merged.map((i) => (i.type === 'separator' ? '---' : i.label));
+  assert.deepStrictEqual(labels, ['剪切', '复制', '粘贴', '粘贴并匹配样式', '全选', '---', '自定义右键菜单…']);
+  // 确认保留的是原生粘贴而非扩展粘贴
+  const pasteItems = merged.filter((i) => i.label === '粘贴' || i.label === '黏贴');
+  assert.strictEqual(pasteItems.length, 1);
+  assert.strictEqual(pasteItems[0].id, 'native:paste');
+
+  // 原生自身重复传入两个粘贴也应被清洗
+  const dupNative = ctxMenu.dedupeMenuItems([
+    { id: 'native:paste-1', label: '粘贴' },
+    { id: 'native:paste-2', role: 'paste', label: 'Paste' },
+    { type: 'separator' },
+    { type: 'separator' },
+    { id: 'sub', label: '更多', submenu: [{ id: 'a', label: '粘贴' }, { id: 'b', label: '粘贴' }] },
+  ]);
+  assert.strictEqual(dupNative.filter((i) => i.label === '粘贴' || i.label === 'Paste').length, 1);
+  assert.strictEqual(dupNative.find((i) => i.id === 'sub').submenu.length, 1);
+});
+
+test('getImageExtensionFromMime & pickPreferredImageMime: prefers png/jpeg/webp/gif and maps extensions', () => {
+  assert.strictEqual(ctxMenu.getImageExtensionFromMime('image/png'), 'png');
+  assert.strictEqual(ctxMenu.getImageExtensionFromMime('image/jpeg; charset=binary'), 'jpg');
+  assert.strictEqual(ctxMenu.getImageExtensionFromMime('image/webp'), 'webp');
+  assert.strictEqual(ctxMenu.getImageExtensionFromMime('image/svg+xml'), 'svg');
+
+  assert.strictEqual(ctxMenu.pickPreferredImageMime(['text/html', 'image/bmp', 'image/png']), 'image/png');
+  assert.strictEqual(ctxMenu.pickPreferredImageMime(['text/plain', 'image/jpeg', 'image/webp']), 'image/jpeg');
+  assert.strictEqual(ctxMenu.pickPreferredImageMime(['text/plain', 'text/html']), null);
+});
+
+test('executeMenuItemAction: resolves native item id before onDismiss and settles null for extension items', () => {
+  // 场景 1：点击原生菜单项（如 Paste / Rename），必须在 onDismiss 之前拿到原生 id
+  let settledVal = 'PENDING';
+  const finish = (val) => {
+    if (settledVal === 'PENDING') settledVal = val;
+  };
+  let closeSuppressed = null;
+  const fakeClose = (opts) => {
+    closeSuppressed = Boolean(opts && opts.suppressDismiss);
+    if (!closeSuppressed) finish(null);
+  };
+  const nativeConverted = ctxMenu.convertNativeMenuItems(
+    [{ id: 'paste', label: 'Paste' }],
+    (id) => finish(id)
+  );
+  ctxMenu.executeMenuItemAction(nativeConverted[0], fakeClose, () => finish(null));
+  assert.strictEqual(closeSuppressed, true);
+  assert.strictEqual(settledVal, 'paste');
+
+  // 场景 2：点击扩展菜单项（不调用原生 finish(id)），onDismiss 仍需在 finally 中安全收尾，防止主进程 IPC 挂起
+  let extSettled = 'PENDING';
+  let extRan = false;
+  const extFinish = (val) => {
+    if (extSettled === 'PENDING') extSettled = val;
+  };
+  ctxMenu.executeMenuItemAction(
+    { id: 'ext-action', label: 'Ext', onClick: () => { extRan = true; } },
+    (opts) => { if (!(opts && opts.suppressDismiss)) extFinish(null); },
+    () => extFinish(null)
+  );
+  assert.strictEqual(extRan, true);
+  assert.strictEqual(extSettled, null);
+});
+
 console.log(`All ${passed} tests passed!`);

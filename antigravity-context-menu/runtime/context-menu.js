@@ -488,9 +488,105 @@
 
   // ==================== 原生菜单项转换与统一合并纯逻辑 ====================
 
+  function getImageExtensionFromMime(mime) {
+    const m = String(mime || '').toLowerCase().split(';')[0].trim();
+    const map = {
+      'image/png': 'png',
+      'image/jpeg': 'jpg',
+      'image/jpg': 'jpg',
+      'image/webp': 'webp',
+      'image/gif': 'gif',
+      'image/bmp': 'bmp',
+      'image/svg+xml': 'svg',
+      'image/avif': 'avif',
+      'image/tiff': 'tiff',
+    };
+    return map[m] || (m.startsWith('image/') ? m.slice(6).replace(/[^a-z0-9]/g, '') || 'png' : 'bin');
+  }
+
+  function pickPreferredImageMime(types) {
+    if (!Array.isArray(types)) return null;
+    const imageTypes = types.filter((t) => typeof t === 'string' && /^image\//i.test(t));
+    if (imageTypes.length === 0) return null;
+    return (
+      imageTypes.find((t) => /^image\/png$/i.test(t)) ||
+      imageTypes.find((t) => /^image\/jpe?g$/i.test(t)) ||
+      imageTypes.find((t) => /^image\/webp$/i.test(t)) ||
+      imageTypes.find((t) => /^image\/gif$/i.test(t)) ||
+      imageTypes[0]
+    );
+  }
+
+  function stripAcceleratorMnemonic(label) {
+    if (typeof label !== 'string') return '';
+    // Electron/Windows 菜单助记符：&Paste -> Paste，&& -> &
+    return label.replace(/&&/g, '\u0000').replace(/&(?=[^\s&])/g, '').replace(/\u0000/g, '&').trim();
+  }
+
+  function normalizeMenuLabel(label) {
+    return stripAcceleratorMnemonic(label).replace(/\s+/g, ' ').trim().toLowerCase();
+  }
+
+  function detectCanonicalEditAction(item) {
+    if (!item || typeof item !== 'object' || item.type === 'separator' || item.type === 'header') {
+      return null;
+    }
+    if (item.visible === false) return null;
+    if (Array.isArray(item.submenu) && item.submenu.length > 0) return null;
+
+    const role = String(item.role || '').trim().toLowerCase();
+    const id = String(item.nativeId || item.id || '').trim().toLowerCase().replace(/^native:/, '');
+    const lbl = normalizeMenuLabel(item.label || '');
+
+    if (
+      role === 'paste' ||
+      id === 'paste' ||
+      id === 'edit-paste' ||
+      /(?:^|[:._-])paste$/.test(id) ||
+      lbl === 'paste' ||
+      lbl === '粘贴' ||
+      lbl === '黏贴'
+    ) {
+      return 'paste';
+    }
+    if (
+      role === 'cut' ||
+      id === 'cut' ||
+      id === 'edit-cut' ||
+      /(?:^|[:._-])cut$/.test(id) ||
+      lbl === 'cut' ||
+      lbl === '剪切'
+    ) {
+      return 'cut';
+    }
+    if (
+      role === 'copy' ||
+      id === 'copy' ||
+      id === 'edit-copy' ||
+      /(?:^|[:._-])copy$/.test(id) ||
+      lbl === 'copy' ||
+      lbl === '复制'
+    ) {
+      return 'copy';
+    }
+    if (
+      role === 'selectall' ||
+      role === 'select-all' ||
+      id === 'selectall' ||
+      id === 'select-all' ||
+      id === 'edit-select-all' ||
+      /(?:^|[:._-])select[-_]?all$/.test(id) ||
+      lbl === 'select all' ||
+      lbl === '全选'
+    ) {
+      return 'select-all';
+    }
+    return null;
+  }
+
   function inferNativeItemMeta(item) {
     const id = String(item && item.id || '').toLowerCase();
-    const lbl = String(item && item.label || '').toLowerCase();
+    const lbl = normalizeMenuLabel(item && item.label || '');
     const key = `${id} ${lbl}`;
     const isDanger = /\b(delete|remove|trash|clear|kill|discard)\b|删除|移除|清空|丢弃|终止/.test(key);
     let icon = 'none';
@@ -510,7 +606,7 @@
       icon = 'copy';
     } else if (/\b(cut)\b|剪切/.test(key)) {
       icon = 'scissors';
-    } else if (/\b(paste)\b|粘贴/.test(key)) {
+    } else if (/\b(paste)\b|粘贴|黏贴/.test(key)) {
       icon = 'clipboard';
     } else if (/\b(new|add|create)\b|新建|添加/.test(key)) {
       icon = 'plus';
@@ -527,21 +623,23 @@
     const out = [];
     for (const item of nativeItems) {
       if (!item || typeof item !== 'object') continue;
+      if (item.visible === false) continue;
       if (item.type === 'separator') {
         out.push({ type: 'separator' });
         continue;
       }
-      const rawLabel = typeof item.label === 'string' ? item.label : '';
+      const rawLabel = stripAcceleratorMnemonic(typeof item.label === 'string' ? item.label : '');
       const label = typeof translateFn === 'function' ? translateFn(rawLabel) : rawLabel;
       const meta = inferNativeItemMeta({ ...item, label });
       if (item.type === 'submenu' || (Array.isArray(item.submenu) && item.submenu.length > 0)) {
         out.push({
           id: `native:${item.id || label}`,
           nativeId: item.id,
+          role: item.role,
           label,
           icon: meta.icon,
           danger: meta.danger,
-          disabled: Boolean(item.disabled),
+          disabled: Boolean(item.disabled || item.enabled === false),
           shortcut: item.accelerator || '',
           submenu: convertNativeMenuItems(item.submenu || [], onSelect, translateFn),
         });
@@ -550,10 +648,11 @@
       out.push({
         id: `native:${item.id || label}`,
         nativeId: item.id,
+        role: item.role,
         label,
         icon: meta.icon,
         danger: meta.danger,
-        disabled: Boolean(item.disabled),
+        disabled: Boolean(item.disabled || item.enabled === false),
         shortcut: item.accelerator || '',
         onClick: () => {
           if (typeof onSelect === 'function') onSelect(item.id);
@@ -563,14 +662,116 @@
     return out;
   }
 
+  function inspectNativeMenuItems(nativeItems) {
+    const flags = {
+      hasCopy: false,
+      hasCut: false,
+      hasPaste: false,
+      hasSelectAll: false,
+    };
+    if (!Array.isArray(nativeItems)) return flags;
+    for (const it of nativeItems) {
+      if (!it || it.type === 'separator' || it.visible === false) continue;
+      const action = detectCanonicalEditAction(it);
+      if (action === 'copy') flags.hasCopy = true;
+      else if (action === 'cut') flags.hasCut = true;
+      else if (action === 'paste') flags.hasPaste = true;
+      else if (action === 'select-all') flags.hasSelectAll = true;
+    }
+    return flags;
+  }
+
   function hasNativeCopyItem(nativeItems) {
-    if (!Array.isArray(nativeItems)) return false;
-    return nativeItems.some((it) => {
-      if (!it || it.type === 'separator') return false;
-      const id = String(it.id || '').toLowerCase();
-      const lbl = String(it.label || '').trim().toLowerCase();
-      return id === 'copy' || lbl === 'copy' || lbl === '复制';
-    });
+    return inspectNativeMenuItems(nativeItems).hasCopy;
+  }
+
+  function cleanMenuSeparators(items) {
+    if (!Array.isArray(items)) return [];
+    const out = [];
+    for (const it of items) {
+      if (!it) continue;
+      if (it.type === 'separator') {
+        if (out.length === 0 || out[out.length - 1].type === 'separator') continue;
+        out.push(it);
+      } else {
+        out.push(it);
+      }
+    }
+    while (out.length > 0 && out[out.length - 1].type === 'separator') {
+      out.pop();
+    }
+    return out;
+  }
+
+  function dedupeMenuItems(items) {
+    if (!Array.isArray(items) || items.length === 0) return [];
+    const out = [];
+    const seenIds = new Set();
+    const seenCanonical = new Set();
+    const seenLabels = new Set();
+
+    for (const item of items) {
+      if (!item || typeof item !== 'object') continue;
+      if (item.visible === false) continue;
+      if (item.type === 'separator' || item.type === 'header') {
+        out.push(item);
+        continue;
+      }
+
+      const hasSub = Array.isArray(item.submenu) && item.submenu.length > 0;
+      const normalizedItem = hasSub ? { ...item, submenu: dedupeMenuItems(item.submenu) } : item;
+      if (hasSub && normalizedItem.submenu.length === 0) continue;
+
+      if (normalizedItem.id) {
+        const idKey = String(normalizedItem.id).trim().toLowerCase();
+        if (idKey && seenIds.has(idKey)) continue;
+        if (idKey) seenIds.add(idKey);
+      }
+
+      if (!hasSub) {
+        const canonical = detectCanonicalEditAction(normalizedItem);
+        if (canonical) {
+          if (seenCanonical.has(canonical)) continue;
+          seenCanonical.add(canonical);
+        }
+        const labelKey = normalizeMenuLabel(normalizedItem.label || '');
+        if (labelKey) {
+          if (seenLabels.has(labelKey)) continue;
+          seenLabels.add(labelKey);
+        }
+      }
+
+      out.push(normalizedItem);
+    }
+
+    return cleanMenuSeparators(out);
+  }
+
+  function executeMenuItemAction(item, closeFn, onDismiss) {
+    if (!item || item.disabled) return false;
+    if (typeof closeFn === 'function') {
+      closeFn({ suppressDismiss: true });
+    }
+    try {
+      if (typeof item.onClick === 'function') {
+        item.onClick();
+      }
+    } finally {
+      if (typeof onDismiss === 'function') {
+        try {
+          onDismiss();
+        } catch (_) {}
+      }
+    }
+    return true;
+  }
+
+  function mergeNativeAndExtensionItems(convertedNative, extItems) {
+    const nativeList = Array.isArray(convertedNative) ? convertedNative : [];
+    const extList = Array.isArray(extItems) ? extItems : [];
+    if (extList.length === 0) return dedupeMenuItems(nativeList);
+    if (nativeList.length === 0) return dedupeMenuItems(extList);
+    return dedupeMenuItems([...nativeList, { type: 'separator' }, ...extList]);
   }
 
   function renderActionTemplate(template, ctx) {
@@ -884,8 +1085,16 @@
       extractBestPathFromText,
       stripShellPrompt,
       extractCommandFromText,
+      getImageExtensionFromMime,
+      pickPreferredImageMime,
+      stripAcceleratorMnemonic,
+      detectCanonicalEditAction,
       convertNativeMenuItems,
+      inspectNativeMenuItems,
       hasNativeCopyItem,
+      dedupeMenuItems,
+      executeMenuItemAction,
+      mergeNativeAndExtensionItems,
       moduleMatchesZone,
       applyPlacementFolding,
       DEFAULT_ITEM_PLACEMENT,
@@ -978,7 +1187,7 @@
           if (Array.isArray(data.config.disabledModules)) {
             registry.config.disabledModules = [...data.config.disabledModules];
           }
-          if (Array.isArray(data.config.customActions) && data.config.customActions.length > 0) {
+          if (Array.isArray(data.config.customActions)) {
             registry.config.customActions = [...data.config.customActions];
           }
           if (data.config.placement && typeof data.config.placement === 'object') {
@@ -1494,7 +1703,8 @@
       const start = typeof target.selectionStart === 'number' ? target.selectionStart : target.value.length;
       const end = typeof target.selectionEnd === 'number' ? target.selectionEnd : target.value.length;
       const next = target.value.slice(0, start) + text + target.value.slice(end);
-      const setter = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, 'value')?.set;
+      const proto = target.tagName === 'INPUT' ? window.HTMLInputElement.prototype : window.HTMLTextAreaElement.prototype;
+      const setter = proto ? Object.getOwnPropertyDescriptor(proto, 'value')?.set : null;
       if (setter) setter.call(target, next);
       else target.value = next;
       target.selectionStart = target.selectionEnd = start + text.length;
@@ -1536,6 +1746,194 @@
       return ['text', 'search', 'url', 'email', 'password', 'tel', 'number'].includes(t) && !el.readOnly && !el.disabled;
     }
     return Boolean(el.isContentEditable || el.closest('[contenteditable="true"]'));
+  }
+
+  function resolveEditableHost(el) {
+    if (!el || el.nodeType !== 1) return null;
+    if (el.tagName === 'TEXTAREA' || el.tagName === 'INPUT') return el;
+    if (typeof el.closest === 'function') {
+      const host = el.closest('textarea, input, [contenteditable="true"], [contenteditable=""]');
+      if (host) return host;
+    }
+    return el;
+  }
+
+  function insertPlainTextIntoEditable(target, text) {
+    if (!target || !text) return false;
+    const host = resolveEditableHost(target) || target;
+    try {
+      host.focus?.();
+    } catch (_) {}
+
+    let inserted = false;
+    try {
+      inserted = Boolean(document.execCommand('insertText', false, text));
+    } catch (_) {
+      inserted = false;
+    }
+    if (!inserted && (host.tagName === 'TEXTAREA' || host.tagName === 'INPUT') && typeof host.setRangeText === 'function') {
+      const start = typeof host.selectionStart === 'number' ? host.selectionStart : host.value.length;
+      const end = typeof host.selectionEnd === 'number' ? host.selectionEnd : start;
+      host.setRangeText(text, start, end, 'end');
+      host.dispatchEvent(new Event('input', { bubbles: true }));
+      inserted = true;
+    }
+    return inserted;
+  }
+
+  function dispatchSyntheticPasteEvent(target, dataTransfer) {
+    if (!target || !dataTransfer) return { dispatched: false, defaultPrevented: false };
+    const host = resolveEditableHost(target) || target;
+    try {
+      host.focus?.();
+    } catch (_) {}
+
+    let pasteEvt;
+    try {
+      pasteEvt = new ClipboardEvent('paste', {
+        clipboardData: dataTransfer,
+        bubbles: true,
+        cancelable: true,
+      });
+    } catch (_) {
+      pasteEvt = new Event('paste', { bubbles: true, cancelable: true });
+    }
+    if (
+      !pasteEvt.clipboardData ||
+      (dataTransfer.files &&
+        dataTransfer.files.length > 0 &&
+        (!pasteEvt.clipboardData.files || pasteEvt.clipboardData.files.length === 0))
+    ) {
+      try {
+        Object.defineProperty(pasteEvt, 'clipboardData', {
+          value: dataTransfer,
+          configurable: true,
+        });
+      } catch (_) {}
+    }
+
+    const active = document.activeElement;
+    const dispatchTarget = active && active !== document.body && host.contains(active) ? active : host;
+    dispatchTarget.dispatchEvent(pasteEvt);
+    return { dispatched: true, defaultPrevented: Boolean(pasteEvt.defaultPrevented) };
+  }
+
+  async function performSmartPaste(target) {
+    if (!target || !target.isConnected) return false;
+    const host = resolveEditableHost(target) || target;
+    try {
+      host.focus?.();
+    } catch (_) {}
+
+    // 1. 优先尝试宿主 Electron 原生粘贴通道（若未来宿主支持 /sys/paste，100% 等同 Ctrl+V）
+    if (sysBridge && sysBridge.nativePaste) {
+      const nativeRes = await callSysBridge('/sys/paste', {});
+      if (nativeRes && nativeRes.ok) {
+        return true;
+      }
+    }
+
+    // 2. 异步剪贴板 API：完整支持读取图片（截图/复制图片）、HTML 与纯文本并派发真实 ClipboardEvent('paste')
+    if (navigator.clipboard && typeof navigator.clipboard.read === 'function' && typeof DataTransfer === 'function') {
+      try {
+        const clipItems = await navigator.clipboard.read();
+        if (Array.isArray(clipItems) && clipItems.length > 0) {
+          const dt = new DataTransfer();
+          let imageCount = 0;
+          let plainText = '';
+          let htmlText = '';
+
+          for (const clipItem of clipItems) {
+            if (!clipItem || !Array.isArray(clipItem.types)) continue;
+            const preferredImg = pickPreferredImageMime(clipItem.types);
+            if (preferredImg) {
+              try {
+                const blob = await clipItem.getType(preferredImg);
+                if (blob && blob.size > 0) {
+                  const ext = getImageExtensionFromMime(blob.type || preferredImg);
+                  const file = new File([blob], `pasted-image-${Date.now()}-${imageCount + 1}.${ext}`, {
+                    type: blob.type || preferredImg,
+                  });
+                  dt.items.add(file);
+                  imageCount += 1;
+                }
+              } catch (_) {}
+            }
+            if (!plainText && clipItem.types.includes('text/plain')) {
+              try {
+                const textBlob = await clipItem.getType('text/plain');
+                plainText = await textBlob.text();
+              } catch (_) {}
+            }
+            if (!htmlText && clipItem.types.includes('text/html')) {
+              try {
+                const htmlBlob = await clipItem.getType('text/html');
+                htmlText = await htmlBlob.text();
+              } catch (_) {}
+            }
+          }
+
+          if (plainText) {
+            try {
+              dt.setData('text/plain', plainText);
+            } catch (_) {}
+          }
+          if (htmlText) {
+            try {
+              dt.setData('text/html', htmlText);
+            } catch (_) {}
+          }
+
+          if (imageCount > 0) {
+            const { defaultPrevented } = dispatchSyntheticPasteEvent(host, dt);
+            if (!defaultPrevented) {
+              try {
+                document.execCommand('paste');
+              } catch (_) {}
+            }
+            return true;
+          }
+
+          if (plainText || htmlText) {
+            const { defaultPrevented } = dispatchSyntheticPasteEvent(host, dt);
+            if (!defaultPrevented && plainText) {
+              insertPlainTextIntoEditable(host, plainText);
+            }
+            return true;
+          }
+        }
+      } catch (_) {
+        // 降级到 readText / execCommand
+      }
+    }
+
+    // 3. 文本粘贴降级通道
+    if (navigator.clipboard && typeof navigator.clipboard.readText === 'function') {
+      try {
+        const txt = await navigator.clipboard.readText();
+        if (txt) {
+          if (typeof DataTransfer === 'function') {
+            const dt = new DataTransfer();
+            try {
+              dt.setData('text/plain', txt);
+            } catch (_) {}
+            const { defaultPrevented } = dispatchSyntheticPasteEvent(host, dt);
+            if (defaultPrevented) return true;
+          }
+          if (insertPlainTextIntoEditable(host, txt)) return true;
+        }
+      } catch (_) {}
+    }
+
+    // 4. 最终兜底：execCommand('paste')
+    try {
+      if (document.execCommand('paste')) {
+        return true;
+      }
+    } catch (_) {}
+
+    showToast('请使用 Ctrl+V 粘贴', 'warn');
+    return false;
   }
 
   function getCaretTextAndOffset(clientX, clientY) {
@@ -1745,7 +2143,7 @@
     // 命中代码块
     if (ctx.codeBlockText) return true;
     // 输入框（根据偏好）
-    if (ctx.editable && registry.config.prefs.enableOnInputs !== false) return true;
+    if (ctx.editable) return registry.config.prefs.enableOnInputs !== false;
     // 其他正文区域接管
     return true;
   }
@@ -1810,7 +2208,7 @@
           {
             id: 'path-copy-native',
             label: '复制完整路径',
-            shortcut: p.platform === 'win32' ? '\\' : '',
+            shortcut: ctx.platform === 'win32' ? '\\' : '',
             onClick: () => void copyText(p.path, '路径'),
           },
           {
@@ -1973,14 +2371,15 @@
         });
       }
       if (ctx.editable) {
-        if (ctx.selectionText) {
+        if (ctx.selectionText && !ctx.hasNativeCut) {
           items.push({
             id: 'edit-cut',
             label: '剪切',
             icon: 'scissors',
             shortcut: 'Ctrl+X',
             onClick: () => {
-              ctx.target?.focus?.();
+              const host = resolveEditableHost(ctx.target) || ctx.target;
+              host?.focus?.();
               try {
                 document.execCommand('cut');
               } catch (_) {
@@ -1989,23 +2388,17 @@
             },
           });
         }
-        items.push({
-          id: 'edit-paste',
-          label: '粘贴',
-          icon: 'clipboard',
-          shortcut: 'Ctrl+V',
-          onClick: async () => {
-            try {
-              const txt = await navigator.clipboard.readText();
-              if (txt && ctx.target) {
-                ctx.target.focus();
-                document.execCommand('insertText', false, txt);
-              }
-            } catch (_) {
-              showToast('请使用 Ctrl+V 粘贴', 'warn');
-            }
-          },
-        });
+        if (!ctx.hasNativePaste) {
+          items.push({
+            id: 'edit-paste',
+            label: '粘贴',
+            icon: 'clipboard',
+            shortcut: 'Ctrl+V',
+            onClick: () => {
+              void performSmartPaste(ctx.target);
+            },
+          });
+        }
       }
       if (ctx.codeBlockText) {
         items.push({
@@ -2015,7 +2408,7 @@
           onClick: () => void copyText(ctx.codeBlockText, '代码块'),
         });
       }
-      if (ctx.editable || !ctx.selectionText) {
+      if ((ctx.editable || !ctx.selectionText) && !ctx.hasNativeSelectAll) {
         items.push({
           id: 'edit-select-all',
           label: '全选',
@@ -2023,9 +2416,10 @@
           shortcut: 'Ctrl+A',
           onClick: () => {
             if (ctx.editable && ctx.target) {
-              ctx.target.focus();
-              if (typeof ctx.target.select === 'function') {
-                ctx.target.select();
+              const host = resolveEditableHost(ctx.target) || ctx.target;
+              host?.focus?.();
+              if (typeof host?.select === 'function') {
+                host.select();
                 return;
               }
             }
@@ -2475,6 +2869,8 @@
           position: fixed;
           min-width: 192px;
           max-width: 268px;
+          max-height: calc(100vh - 16px);
+          overflow-y: auto;
           padding: 4px;
           background: var(--bg);
           border: 1px solid var(--border);
@@ -2605,6 +3001,8 @@
           position: fixed;
           min-width: 184px;
           max-width: 268px;
+          max-height: calc(100vh - 16px);
+          overflow-y: auto;
           padding: 4px;
           background: var(--bg);
           border: 1px solid var(--border);
@@ -2873,11 +3271,11 @@
     }, 2800);
   }
 
-  function closeMenu() {
+  function closeMenu(closeOpts) {
     if (activeMenuCloseFn) {
       const fn = activeMenuCloseFn;
       activeMenuCloseFn = null;
-      fn();
+      fn(closeOpts);
     }
     if (menuContainer) {
       menuContainer.innerHTML = '';
@@ -2903,14 +3301,17 @@
     el.style.top = `${top}px`;
   }
 
-  function renderMenuItemsList(items, posX, posY, options = {}) {
+  function renderMenuItemsList(rawItems, posX, posY, options = {}) {
     closeMenu();
     ensureShadowRoot();
+    const items = dedupeMenuItems(rawItems);
     if (!items || items.length === 0) return false;
 
     const menuEl = document.createElement('div');
     menuEl.className = 'menu';
     menuEl.setAttribute('role', 'menu');
+    // 阻止点击菜单按钮时抢走编辑框焦点与选区，保证剪切/粘贴/全选作用于原光标位置
+    menuEl.addEventListener('mousedown', (e) => e.preventDefault());
 
     let openSubEl = null;
     const closeSubmenu = () => {
@@ -2989,6 +3390,7 @@
           closeSubmenu();
           const sub = document.createElement('div');
           sub.className = 'submenu';
+          sub.addEventListener('mousedown', (e) => e.preventDefault());
           for (const subItem of item.submenu) {
             if (!subItem) continue;
             if (subItem.type === 'separator') {
@@ -3013,9 +3415,8 @@
             sbtn.addEventListener('click', (e) => {
               e.stopPropagation();
               if (subItem.disabled) return;
-              closeMenu();
               try {
-                subItem.onClick && subItem.onClick();
+                executeMenuItemAction(subItem, closeMenu, options.onDismiss);
               } catch (_) {}
             });
             sub.appendChild(sbtn);
@@ -3047,9 +3448,8 @@
         btn.addEventListener('click', (e) => {
           e.stopPropagation();
           if (item.disabled) return;
-          closeMenu();
           try {
-            item.onClick && item.onClick();
+            executeMenuItemAction(item, closeMenu, options.onDismiss);
           } catch (_) {}
         });
       }
@@ -3112,13 +3512,13 @@
     window.addEventListener('scroll', onBlur, true);
     window.addEventListener('blur', onBlur);
 
-    activeMenuCloseFn = () => {
+    activeMenuCloseFn = (closeOpts) => {
       closeSubmenu();
       window.removeEventListener('keydown', onKeyDown, true);
       window.removeEventListener('pointerdown', onOutsidePointer, true);
       window.removeEventListener('scroll', onBlur, true);
       window.removeEventListener('blur', onBlur);
-      if (typeof options.onDismiss === 'function') {
+      if (!(closeOpts && closeOpts.suppressDismiss) && typeof options.onDismiss === 'function') {
         try {
           options.onDismiss();
         } catch (_) {}
@@ -3427,7 +3827,12 @@
     Copy: '复制',
     Cut: '剪切',
     Paste: '粘贴',
+    'Paste and Match Style': '粘贴并匹配样式',
+    'Paste as Plain Text': '粘贴为纯文本',
+    Undo: '撤销',
+    Redo: '重做',
     'Select All': '全选',
+    'Inspect Element': '检查元素',
     'Conversation Name': '对话名称',
     'Conversation ID': '对话 ID',
     'Project Name': '项目名称',
@@ -3490,7 +3895,21 @@
   // 将左侧栏、标签页、主工作区的所有原生右键菜单统一渲染为插件风格，并按区域智能组合功能！
   window.__AGY_SHOW_UNIFIED_CONTEXT_MENU__ = function (nativeItems) {
     try {
-      const freshCtx = Date.now() - lastCapturedTs < 1500 ? lastCapturedCtx : null;
+      const now = Date.now();
+      let freshCtx = null;
+      if (lastCapturedCtx && now - lastCapturedTs < 1000) {
+        const dist = Math.hypot(
+          (lastCapturedCtx.clientX || 0) - (lastPointerPos.x || 0),
+          (lastCapturedCtx.clientY || 0) - (lastPointerPos.y || 0)
+        );
+        if (dist <= 48) {
+          freshCtx = lastCapturedCtx;
+        }
+      }
+      // 消费后立即清空，防止后续在其他区域触发原生菜单时复用旧编辑区上下文
+      lastCapturedCtx = null;
+      lastCapturedTs = 0;
+
       if (freshCtx && freshCtx.event && freshCtx.event.shiftKey) {
         return '__FALLBACK_NATIVE__';
       }
@@ -3516,7 +3935,7 @@
           translateNativeLabel
         );
 
-        let finalItems = convertedNative;
+        let finalItems = dedupeMenuItems(convertedNative);
 
         // 分区展示策略：
         // 1. 左侧栏 (zone: 'sidebar')：顶部纯粹展示全部中文原生选项；若有声明了 sidebar/all 的扩展模块或自定义动作，则在分隔线下方优雅追加！
@@ -3532,9 +3951,13 @@
         );
 
         if (!isPureChromeWithoutExt && freshCtx) {
+          const nativeFlags = inspectNativeMenuItems(nativeItems);
           const mergedCtx = {
             ...freshCtx,
-            hasNativeCopy: hasNativeCopyItem(nativeItems),
+            hasNativeCopy: nativeFlags.hasCopy,
+            hasNativeCut: nativeFlags.hasCut,
+            hasNativePaste: nativeFlags.hasPaste,
+            hasNativeSelectAll: nativeFlags.hasSelectAll,
           };
           const extItems = registry.buildMenuItems(mergedCtx, {
             showToast,
@@ -3543,7 +3966,7 @@
             openPathWithDefaultApp,
           });
           if (extItems.length > 0) {
-            finalItems = [...convertedNative, { type: 'separator' }, ...extItems];
+            finalItems = mergeNativeAndExtensionItems(convertedNative, extItems);
           }
         }
 
@@ -3659,6 +4082,11 @@
   window.addEventListener(
     'keydown',
     (event) => {
+      if (event.key === 'Escape' && modalContainer && modalContainer.innerHTML) {
+        event.preventDefault();
+        closeSettingsModal();
+        return;
+      }
       if (event.altKey && !event.ctrlKey && !event.metaKey && event.key.toLowerCase() === 'm') {
         event.preventDefault();
         if (modalContainer && modalContainer.innerHTML) {
