@@ -35,8 +35,9 @@ def main():
 
         ws_list = payload.get("workspacePaths") if isinstance(payload.get("workspacePaths"), list) else []
         workspace = ws_list[0] if ws_list else str(payload.get("cwd") or "")
+        conv_id = str(payload.get("conversationId") or "")
         store = memory_core.MemoryStore(readonly_fast=True)
-        summary = store.build_session_start_context(workspace=workspace)
+        summary = store.build_session_start_context(workspace=workspace, conversation_id=conv_id)
         if summary:
             out["injectSteps"] = [{"systemMessage": {"systemMessage": summary}}]
     except Exception as exc:

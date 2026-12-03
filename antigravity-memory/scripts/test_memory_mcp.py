@@ -197,6 +197,10 @@ class TestAntigravityMemory(unittest.TestCase):
         self.assertTrue(os.path.exists(del_resp["result"]["structuredContent"]["archived_path"]))
 
     def test_lifecycle_hooks_end_to_end(self):
+        cfg = memory_core.load_config()
+        cfg["recall"]["sessionStartMode"] = "pinned_only"
+        memory_core.save_config(cfg)
+
         store = memory_core.MemoryStore()
         store.add_memory(
             title="PowerShell 避免使用 && 链式命令（旧版兼容）",
@@ -335,6 +339,290 @@ class TestAntigravityMemory(unittest.TestCase):
         self.assertEqual(lines[2]["stats"]["long_term"], 1)
         self.assertEqual(lines[3]["stats"]["total"], 1)
         self.assertEqual(lines[4]["status"], "stopping")
+
+    def test_recall_dedup_same_input_and_allow_new_tool_error(self):
+        store = memory_core.MemoryStore()
+        for idx in range(4):
+            store.add_memory(
+                title=f"Sidecar Bridge 通信排查要点 {idx + 1}",
+                content=f"排查 Sidecar Bridge 端口通信与调试问题时的第 {idx + 1} 项检查规范。",
+                kind="long_term",
+                category="architecture",
+                tags=["sidecar", "bridge"],
+            )
+        mk = store.add_memory(
+            title="Chrome DevTools 9222 端口连接被拒绝",
+            content="遇到 ECONNREFUSED 127.0.0.1:9222 时需先确认调试端口已监听。",
+            kind="mistake",
+            severity="high",
+            tags=["devtools", "port"],
+            error_signature="ECONNREFUSED 127.0.0.1:9222",
+        )["memory"]
+
+        conv_id = "conv-s1-dedup"
+        query = "排查 Sidecar Bridge 端口通信与调试问题"
+        r1 = store.recall_for_turn(conv_id, query)
+        self.assertGreaterEqual(len(r1["items"]), 1)
+
+        # 同一会话、相同 lastUserInput 且无新报错，必须短路返回空，不能挤出第 4 条记忆
+        r2 = store.recall_for_turn(conv_id, query)
+        self.assertEqual(r2["items"], [])
+        self.assertEqual(r2["text"], "")
+
+        # 发生新的工具报错后，即使 lastUserInput 相同也必须能唤醒避坑记忆
+        store.record_tool_error(conv_id, "run_command", "Error: connect ECONNREFUSED 127.0.0.1:9222")
+        r3 = store.recall_for_turn(conv_id, query)
+        self.assertTrue(any(m["id"] == mk["id"] for m in r3["items"]))
+
+        # 报错消化后，下一轮同一输入无新报错时继续短路返回空
+        r4 = store.recall_for_turn(conv_id, query)
+        self.assertEqual(r4["items"], [])
+        self.assertEqual(r4["text"], "")
+
+    def test_session_start_records_injected_turns_cooldown(self):
+        cfg = memory_core.load_config()
+        cfg["recall"]["sessionStartMode"] = "pinned_only"
+        memory_core.save_config(cfg)
+
+        store = memory_core.MemoryStore()
+        lt = store.add_memory(
+            title="Electron Sidecar 通信机制规范",
+            content="排查 Electron Sidecar 通信机制时必须检查 window.sidecar.conversationId。",
+            kind="long_term",
+            category="architecture",
+            pinned=True,
+            tags=["electron", "sidecar"],
+        )["memory"]
+
+        conv_id = "conv-s1-ss"
+        summary = store.build_session_start_context(workspace="e:/AI/Agy", conversation_id=conv_id)
+        self.assertIn("Electron Sidecar 通信机制规范", summary)
+
+        # 首轮 PreInvocation 不得重复注入 SessionStart 刚刚注入过的同一批记忆
+        recalled = store.recall_for_turn(conv_id, "Electron Sidecar 通信机制规范", workspace="e:/AI/Agy")
+        self.assertFalse(any(m["id"] == lt["id"] for m in recalled["items"]))
+
+    def test_pre_invocation_scoring_precision_and_false_positive_guard(self):
+        store = memory_core.MemoryStore()
+        ws = "e:/AI/Agy"
+        mk_sidecar = store.add_memory(
+            title="Antigravity Sidecar 面板会话跟随必须读 window.sidecar.conversationId，且更新前端需 Ctrl+R 重载",
+            content=(
+                "### 错误现象\n"
+                "切换会话时面板没有刷新，关闭重开也不生效。\n"
+                "### 根因与修复\n"
+                "必须读取 window.sidecar.conversationId，并设置 Cache-Control no-store，前端更新后按 Ctrl+R 重载。"
+            ),
+            kind="mistake",
+            category="bug",
+            scope="workspace",
+            workspace=ws,
+            severity="high",
+            tags=["sidecar", "conversationId"],
+            error_signature="Sidecar 切换 session 不更新 window.sidecar.conversationId",
+        )["memory"]
+        mk_loader = store.add_memory(
+            title="修改 core/pluginLoader.js 后必须递增 PLUGIN_LOADER_VERSION，否则 app.asar 跳过更新",
+            content=(
+                "### 错误现象\n"
+                "在 core/pluginLoader.js 中新增了 Memory Bridge 并执行了 build/sync，重启后前端仍提示未检测到本地 Bridge。\n"
+                "### 正确做法\n"
+                "修改 pluginLoader.js 后务必递增 PLUGIN_LOADER_VERSION，重新检查部署。"
+            ),
+            kind="mistake",
+            category="bug",
+            scope="workspace",
+            workspace=ws,
+            severity="high",
+            tags=["pluginLoader", "PLUGIN_LOADER_VERSION", "bridge"],
+            error_signature="未检测到本地 Bridge PLUGIN_LOADER_VERSION app.asar 未更新",
+        )["memory"]
+        store.add_memory(
+            title="插件界面背景色与 Antigravity 原生保持一致，仅强调色可做插件专属区分",
+            content="为 Antigravity 开发 UI 插件时，面板背景色、卡片层次、边框与文字前景色必须严格跟随默认主题，安排好视觉层级。",
+            kind="long_term",
+            category="architecture",
+            scope="workspace",
+            workspace=ws,
+            confidence=0.95,
+            tags=["ui", "theme"],
+        )
+
+        # 负向用例：日常对话 / 含“错误”“提示”“检查”“问题”“安排”“修复”等泛化词，均须返回空
+        negative_queries = [
+            "哈基米呜呜呜",
+            "这里我跟哈基米哭诉的时候错误拉起了提示词注入，检查触发条件是不是有问题",
+            "那么接下来该怎么安排修复任务",
+        ]
+        for idx, q in enumerate(negative_queries):
+            res = store.recall_for_turn(f"conv-s2-neg-{idx}", q, workspace=ws)
+            self.assertEqual(res["items"], [], f"负向用例不应误唤醒: {q} -> {[m['title'] for m in res['items']]}")
+            self.assertEqual(res["text"], "")
+
+        # 正向用例 1：Sidecar 精准唤醒
+        res_pos1 = store.recall_for_turn(
+            "conv-s2-pos-1",
+            "Sidecar 面板切换 session 不更新 window.sidecar.conversationId 怎么修",
+            workspace=ws,
+        )
+        self.assertTrue(any(m["id"] == mk_sidecar["id"] for m in res_pos1["items"]))
+
+        # 正向用例 2：pluginLoader 精准唤醒
+        res_pos2 = store.recall_for_turn(
+            "conv-s2-pos-2",
+            "修改 pluginLoader.js 后提示未检测到本地 Bridge",
+            workspace=ws,
+        )
+        self.assertTrue(any(m["id"] == mk_loader["id"] for m in res_pos2["items"]))
+
+        # 正向用例 3：工具报错 error_hint 命中 error_signature 精准唤醒
+        store.record_tool_error(
+            "conv-s2-pos-3",
+            "run_command",
+            "未检测到本地 Bridge，PLUGIN_LOADER_VERSION 未递增导致 app.asar 未更新",
+        )
+        res_pos3 = store.recall_for_turn("conv-s2-pos-3", "帮我看看刚跑的命令怎么挂了", workspace=ws)
+        self.assertTrue(any(m["id"] == mk_loader["id"] for m in res_pos3["items"]))
+
+    def test_session_start_modes_and_workspace_guard(self):
+        store = memory_core.MemoryStore()
+        ws = "e:/AI/Agy"
+        # 1. 未置顶的高置信长期记忆 & 高危犯错记忆
+        store.add_memory(
+            title="未置顶的高置信开发习惯",
+            content="confidence=0.95 但未 pinned，不应在 pinned_only 模式下被 SessionStart 灌入。",
+            kind="long_term",
+            confidence=0.95,
+            pinned=False,
+        )
+        store.add_memory(
+            title="未置顶的高危避坑记忆",
+            content="severity=high 但未 pinned，不应在 pinned_only 模式下被 SessionStart 灌入。",
+            kind="mistake",
+            severity="high",
+            pinned=False,
+        )
+        # 2. 显式置顶的开发记忆
+        store.add_memory(
+            title="已置顶的核心开发规范",
+            content="显式 pinned=True，仅在有工作区时注入。",
+            kind="long_term",
+            pinned=True,
+        )
+
+        # 默认配置应为 off（方案 A：开局静默，按需触发）
+        self.assertEqual(memory_core.DEFAULT_CONFIG["recall"].get("sessionStartMode"), "off")
+        self.assertEqual(store.build_session_start_context(workspace=ws), "")
+
+        # 非法值回退为 off
+        cfg_bad = memory_core.load_config()
+        cfg_bad["recall"]["sessionStartMode"] = "invalid_mode"
+        memory_core.save_config(cfg_bad)
+        self.assertEqual(memory_core.MemoryStore().build_session_start_context(workspace=ws), "")
+
+        # pinned_only + 有工作区：仅注入 pinned=True 的记忆，不灌入未置顶的高置信/高危记忆
+        cfg_pin = memory_core.load_config()
+        cfg_pin["recall"]["sessionStartMode"] = "pinned_only"
+        memory_core.save_config(cfg_pin)
+        store_pin = memory_core.MemoryStore()
+        ctx_ws = store_pin.build_session_start_context(workspace=ws)
+        self.assertIn("已置顶的核心开发规范", ctx_ws)
+        self.assertNotIn("未置顶的高置信开发习惯", ctx_ws)
+        self.assertNotIn("未置顶的高危避坑记忆", ctx_ws)
+
+        # pinned_only + 无工作区且无 RP：即使有置顶开发记忆也不灌入
+        ctx_no_ws = store_pin.build_session_start_context(workspace="")
+        self.assertEqual(ctx_no_ws, "")
+
+        # pinned_only + 无工作区但激活了 RP：不灌入开发记忆，正常注入活跃 RP 记忆
+        store_pin.manage_rp_profile("create", profile_id="rp-s3", name="测试RP世界")
+        store_pin.add_memory(
+            title="RP 关键主线设定",
+            content="主角身处雾都钟楼。",
+            kind="rp",
+            rp_profile="rp-s3",
+            pinned=True,
+        )
+        store_pin_rp = memory_core.MemoryStore()
+        ctx_rp_only = store_pin_rp.build_session_start_context(workspace="")
+        self.assertIn("RP 关键主线设定", ctx_rp_only)
+        self.assertNotIn("已置顶的核心开发规范", ctx_rp_only)
+
+        # sessionStartMode="off"：即使有工作区与 RP 也始终返回空字符串
+        cfg_off = memory_core.load_config()
+        cfg_off["recall"]["sessionStartMode"] = "off"
+        memory_core.save_config(cfg_off)
+        store_off = memory_core.MemoryStore()
+        self.assertEqual(store_off.build_session_start_context(workspace=ws), "")
+
+        # sessionStartMode="full"：保持原有高置信/高危摘要行为
+        cfg_full = memory_core.load_config()
+        cfg_full["recall"]["sessionStartMode"] = "full"
+        memory_core.save_config(cfg_full)
+        store_full = memory_core.MemoryStore()
+        ctx_full = store_full.build_session_start_context(workspace=ws)
+        self.assertIn("已置顶的核心开发规范", ctx_full)
+        self.assertIn("未置顶的高置信开发习惯", ctx_full)
+        self.assertIn("未置顶的高危避坑记忆", ctx_full)
+        self.assertIn("RP 关键主线设定", ctx_full)
+
+    def test_plan_a_tiered_recall_full_vs_hint_and_symptom_guard(self):
+        store = memory_core.MemoryStore()
+        ws = "e:/AI/Agy"
+        mk = store.add_memory(
+            title="数据库迁移脚本执行超时锁表",
+            content=(
+                "### 错误现象\n"
+                "执行 schema 升级时出现表级死锁卡死，事务长时间挂起。\n"
+                "### 根因与修复\n"
+                "部署流水线在夜间批处理任务期间同时运行了索引重建和缓存预热脚本，导致连接池耗尽。"
+            ),
+            kind="mistake",
+            category="bug",
+            scope="workspace",
+            workspace=ws,
+            severity="high",
+            tags=["migration", "deadlock"],
+            error_signature="Lock wait timeout exceeded",
+        )["memory"]
+
+        # 1. 高置信 (full)：直接命中错误现象描述 -> 注入完整避坑正文
+        r_sym = store.recall_for_turn(
+            "conv-plana-1",
+            "执行 schema 升级时出现表级死锁卡死，事务挂起怎么处理",
+            workspace=ws,
+        )
+        self.assertTrue(any(m["id"] == mk["id"] for m in r_sym["items"]))
+        self.assertIn("连接池耗尽", r_sym["text"])
+        self.assertNotIn("可能相关", r_sym["text"])
+
+        # 2. 高置信 (full)：直接指名错误标题 -> 注入完整避坑正文
+        r_title = store.recall_for_turn(
+            "conv-plana-2",
+            "查一下数据库迁移脚本执行超时锁表怎么避免",
+            workspace=ws,
+        )
+        self.assertTrue(any(m["id"] == mk["id"] for m in r_title["items"]))
+        self.assertIn("连接池耗尽", r_title["text"])
+        self.assertNotIn("可能相关", r_title["text"])
+
+        # 3. 中置信 (hint)：只聊到根因段落里的泛化开发词（未命中错误现象/报错指纹/标题）-> 仅给 1 行目录索引，不灌正文
+        r_hint = store.recall_for_turn(
+            "conv-plana-3",
+            "帮我优化部署流水线夜间批处理索引重建和缓存预热脚本",
+            workspace=ws,
+        )
+        self.assertTrue(any(m["id"] == mk["id"] for m in r_hint["items"]))
+        self.assertIn("可能相关", r_hint["text"])
+        self.assertIn("数据库迁移脚本执行超时锁表", r_hint["text"])
+        self.assertIn("mem_search", r_hint["text"])
+        self.assertNotIn("表级死锁卡死", r_hint["text"])
+        self.assertNotIn("连接池耗尽", r_hint["text"])
+
+        # 4. 低置信 / 闲聊 -> 完全静默
+        r_idle = store.recall_for_turn("conv-plana-4", "今天天气不错，跟哈基米聊聊天", workspace=ws)
+        self.assertEqual(r_idle["items"], [])
+        self.assertEqual(r_idle["text"], "")
 
 
 if __name__ == "__main__":

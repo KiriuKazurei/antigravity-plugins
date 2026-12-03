@@ -56,10 +56,11 @@ DEFAULT_CONFIG = {
     "rpProfiles": {},
     "recall": {
         "enabled": True,
+        "sessionStartMode": "off",
         "sessionStartMaxChars": 1400,
         "preInvocationMaxChars": 1200,
         "topK": 3,
-        "minScore": 0.35,
+        "minScore": 0.45,
         "cooldownTurns": 6,
     },
     "embedding": {
@@ -364,6 +365,24 @@ _CJK_RUN_RE = re.compile(r"[\u4e00-\u9fff]+")
 _ASCII_TOKEN_RE = re.compile(r"[a-zA-Z0-9_.-]+")
 _CAMEL_SPLIT_RE = re.compile(r"(?<=[a-z0-9])(?=[A-Z])")
 
+# 高频中文停用词与泛化词（仅用于查询词提取，保留具体技术词与英文标识符）
+_ZH_STOPWORDS = frozenset(
+    {
+        "的", "了", "在", "是", "我", "你", "他", "她", "它", "们", "这", "那", "和", "与", "或",
+        "就", "都", "也", "还", "很", "把", "被", "让", "给", "从", "到", "为", "对", "于", "吗",
+        "呢", "吧", "啊", "呀", "哦", "嗯", "嘛", "哇", "个", "中", "上", "下", "来", "去", "说",
+        "错误", "问题", "时候", "检查", "提示", "这里", "那里", "不是", "什么", "怎么", "如何",
+        "为什么", "可以", "需要", "没有", "已经", "一个", "这个", "那个", "那么", "接下来",
+        "安排", "进行", "我们", "你们", "他们", "自己", "如果", "因为", "所以", "但是", "或者",
+        "以及", "通过", "使用", "完成", "开始", "继续", "一下", "目前", "现在", "今天", "刚才",
+        "还是", "就是", "只是", "都是", "也是", "还有", "然后", "而且", "不过", "虽然", "可能",
+        "应该", "必须", "是否", "是不是", "的话", "看看", "帮我", "请问", "觉得", "感觉", "知道",
+        "看到", "出现", "发生", "导致", "造成", "影响", "修复", "任务", "处理", "解决", "排查",
+        "分析", "确认", "现象", "做法", "原因", "情况", "方式", "方法", "怎么修",
+    }
+)
+_ZH_PARTICLE_CHARS = frozenset("的了吗呢吧啊呀哦嗯嘛哇跟也")
+
 
 def tokenize_for_fts(text):
     """将中英文与代码标识符转为适合 SQLite FTS5 unicode61 检索的 token 串。"""
@@ -415,13 +434,18 @@ def extract_query_terms(query):
     terms = []
     seen = set()
 
-    def _add(tok):
+    def _add(tok, is_cjk=False):
         t = tok.strip().lower()
         if not t or t in seen:
             return
         # 过滤纯标点与过短噪声
         if re.fullmatch(r"[\W_]+", t):
             return
+        if is_cjk:
+            if t in _ZH_STOPWORDS:
+                return
+            if len(t) == 2 and (t[0] in _ZH_PARTICLE_CHARS or t[1] in _ZH_PARTICLE_CHARS):
+                return
         seen.add(t)
         terms.append(t)
 
@@ -440,12 +464,12 @@ def extract_query_terms(query):
         run = m.group(0)
         n = len(run)
         if n == 1:
-            _add(run)
+            _add(run, is_cjk=True)
         else:
             for i in range(n - 1):
-                _add(run[i : i + 2])
+                _add(run[i : i + 2], is_cjk=True)
             if n <= 4:
-                _add(run)
+                _add(run, is_cjk=True)
 
     return terms[:32]
 
@@ -1259,47 +1283,67 @@ class MemoryStore:
             if filter_tags and not all(ft in rec_tags_low for ft in filter_tags):
                 continue
 
-            # 计算与语料规模无关的词项覆盖率（解决小语料库下 FTS5 IDF≈0 的冷启动问题）
+            # 1. 纯内容相关性得分（词项覆盖 / 标题词项覆盖 / BM25 / 标题直连 / 标签 / 报错指纹 / 向量），与上下文加权严格分离
             hay_low = f"{rec['title']} {rec['content']} {' '.join(rec_tags_low)} {rec['error_signature']}".lower()
+            title_low = rec["title"].lower()
             matched_terms = sum(1 for t in terms if t and t in hay_low)
-            denom = max(1, min(len(terms), 6))
-            coverage_score = min(1.0, matched_terms / denom) if terms else 0.0
+            title_matched = sum(1 for t in terms if t and t in title_low)
+            # CJK 滑动 2-gram 约有 35% 为跨词边界噪声，折算有效词数但保留随查询长度增长的分母以防长句虚高
+            effective_denom = max(1.0, sum(0.65 if _CJK_RUN_RE.fullmatch(t) else 1.0 for t in terms))
+            coverage_score = min(1.0, matched_terms / effective_denom) if terms else 0.0
+            title_coverage = min(1.0, title_matched / effective_denom) if terms else 0.0
 
-            fts_hit_bonus = 0.12 if item["bm25_pos"] is not None else 0.0
-            score = coverage_score * 0.58 + item["bm25_score"] * 0.25 + fts_hit_bonus
+            content_score = coverage_score * 0.58 + title_coverage * 0.25 + item["bm25_score"] * 0.25
 
             # 标题直连加权
-            if rec["title"].lower() in low_query or (low_query and low_query in rec["title"].lower()):
-                score += 0.30
+            title_hit = bool(
+                title_low in low_query or (low_query and low_query in title_low)
+            )
+            if title_hit:
+                content_score += 0.30
 
-            # 标签命中加权
-            tag_hits = sum(1 for t in rec_tags_low if t and (t in low_query or t in terms))
+            # 标签命中加权（兼容纯标签检索）
+            tag_hits = sum(
+                1 for t in rec_tags_low if t and (t in low_query or t in terms or t in filter_tags)
+            )
             if tag_hits:
-                score += min(0.28, tag_hits * 0.14)
+                content_score += min(0.28, tag_hits * 0.14)
 
             # 报错指纹强加权（犯错记忆核心）
+            sig_hit = False
             sig = rec["error_signature"].lower()
             if sig:
                 sig_parts = [p for p in re.split(r"[\s,;|/]+", sig) if len(p) >= 2]
-                if sig in low_err or (low_err and sig in low_query):
-                    score += 0.55
+                if sig in low_err or (low_err and sig in low_query) or (not low_err and sig in low_query):
+                    content_score += 0.55
+                    sig_hit = True
                 elif sig_parts:
                     matched_parts = sum(1 for sp in sig_parts if sp in low_err or sp in low_query)
                     if matched_parts:
-                        score += min(0.45, (matched_parts / len(sig_parts)) * 0.45)
+                        content_score += min(0.45, (matched_parts / len(sig_parts)) * 0.45)
+                        sig_hit = True
 
             # 向量 RRF / 相似度融合加权
-            if item["vec_pos"] is not None:
+            vec_hit = item["vec_pos"] is not None
+            if vec_hit:
                 rrf = 1.0 / (40.0 + item["vec_pos"])
-                score += item["vec_score"] * 0.45 + rrf * 8.0
+                content_score += item["vec_score"] * 0.45 + rrf * 8.0
 
-            # 上下文亲和度加权（工作区 / 严重度 / 置信度）
-            if score > 0:
-                if norm_ws and rec["workspace"] == norm_ws:
-                    score += 0.12
-                if rec["kind"] == "mistake" and rec["severity"] == "high":
-                    score += 0.08
-                score *= 0.75 + 0.25 * float(rec["confidence"])
+            # 硬门槛：内容本身不达标时，禁止靠 workspace (+0.12) + high mistake (+0.08) 硬凑过线
+            has_strong_signal = bool(error_hint) or title_hit or (tag_hits > 0) or sig_hit or vec_hit
+            min_content_gate = min(0.28, float(min_score))
+            if content_score < min_content_gate:
+                continue
+            if not has_strong_signal and matched_terms <= 1 and len(terms) > 1:
+                continue
+
+            # 2. 上下文亲和度加权（仅在通过内容相关性硬门槛后叠加）
+            score = content_score
+            if norm_ws and rec["workspace"] == norm_ws:
+                score += 0.12
+            if rec["kind"] == "mistake" and rec["severity"] == "high":
+                score += 0.08
+            score *= 0.75 + 0.25 * float(rec["confidence"])
 
             if score >= float(min_score):
                 out = dict(rec)
@@ -1378,9 +1422,14 @@ class MemoryStore:
         state["recent_errors"] = errors[-3:]
         self._save_session_state(conversation_id, state)
 
-    def build_session_start_context(self, workspace=""):
+    def build_session_start_context(self, workspace="", conversation_id=""):
         recall_cfg = self.cfg.get("recall") if isinstance(self.cfg.get("recall"), dict) else {}
         if not recall_cfg.get("enabled", True):
+            return ""
+        mode = str(recall_cfg.get("sessionStartMode") or "off").strip().lower()
+        if mode not in ("off", "pinned_only", "full"):
+            mode = "off"
+        if mode == "off":
             return ""
         if not self._has_db and not any(self._iter_markdown_files()):
             return ""
@@ -1389,11 +1438,21 @@ class MemoryStore:
         norm_ws = normalize_workspace(workspace)
         active_rp = sanitize_profile_id(self.cfg.get("activeRpProfile") or "")
 
-        lt = self.list_memories(kind="long_term", status="active", workspace=norm_ws, limit=20)["items"]
-        lt_selected = [m for m in lt if m["pinned"] or m["confidence"] >= 0.85][:5]
+        lt_selected = []
+        mk_selected = []
+        if mode == "full":
+            lt = self.list_memories(kind="long_term", status="active", workspace=norm_ws, limit=20)["items"]
+            lt_selected = [m for m in lt if m["pinned"] or m["confidence"] >= 0.85][:5]
 
-        mistakes = self.list_memories(kind="mistake", status="active", workspace=norm_ws, limit=20)["items"]
-        mk_selected = [m for m in mistakes if m["pinned"] or m["severity"] == "high"][:4]
+            mistakes = self.list_memories(kind="mistake", status="active", workspace=norm_ws, limit=20)["items"]
+            mk_selected = [m for m in mistakes if m["pinned"] or m["severity"] == "high"][:4]
+        elif norm_ws:
+            # pinned_only 模式：仅在有工作区时注入显式 pinned 的开发类记忆，避免闲聊会话被灌入开发规范
+            lt = self.list_memories(kind="long_term", status="active", workspace=norm_ws, limit=20)["items"]
+            lt_selected = [m for m in lt if m["pinned"]][:5]
+
+            mistakes = self.list_memories(kind="mistake", status="active", workspace=norm_ws, limit=20)["items"]
+            mk_selected = [m for m in mistakes if m["pinned"]][:4]
 
         rp_selected = []
         if active_rp:
@@ -1426,6 +1485,17 @@ class MemoryStore:
         text = "\n".join(parts)
         if len(text) > max_chars:
             text = text[: max_chars - 3] + "..."
+
+        conv_id = str(conversation_id or "").strip()
+        if text and conv_id:
+            state = self._load_session_state(conv_id)
+            cur_turn = int(state.get("turn") or 0)
+            injected_turns = state.get("injected_turns") if isinstance(state.get("injected_turns"), dict) else {}
+            for m in lt_selected + mk_selected + rp_selected:
+                injected_turns[m["id"]] = cur_turn
+            state["injected_turns"] = injected_turns
+            self._save_session_state(conv_id, state)
+
         return text
 
     def recall_for_turn(self, conversation_id, user_input, workspace=""):
@@ -1434,18 +1504,27 @@ class MemoryStore:
             return {"text": "", "items": []}
 
         state = self._load_session_state(conversation_id)
-        turn = int(state.get("turn") or 0) + 1
-        state["turn"] = turn
         injected_turns = state.get("injected_turns") if isinstance(state.get("injected_turns"), dict) else {}
         cooldown = int(recall_cfg.get("cooldownTurns") or 6)
         top_k = int(recall_cfg.get("topK") or 3)
-        min_score = float(recall_cfg.get("minScore") or 0.35)
+        min_score = float(recall_cfg.get("minScore") or 0.45)
         max_chars = int(recall_cfg.get("preInvocationMaxChars") or 1200)
 
         # 提取尚未消化的近期工具报错
         recent_errors = state.get("recent_errors") if isinstance(state.get("recent_errors"), list) else []
         unconsumed_errs = [e for e in recent_errors if not e.get("consumed")]
         error_hint = " ".join(f"{e.get('tool', '')} {e.get('error', '')}" for e in unconsumed_errs).strip()
+
+        # 同轮多次工具调用防“挤牙膏”短路：同一用户输入且无新工具报错时直接返回空，不递增 turn
+        norm_input = re.sub(r"\s+", " ", str(user_input or "").strip())
+        input_hash = hashlib.sha256(norm_input.encode("utf-8")).hexdigest()[:16] if norm_input else ""
+        if not error_hint and input_hash and input_hash == state.get("last_input_hash"):
+            return {"text": "", "items": []}
+
+        turn = int(state.get("turn") or 0) + 1
+        state["turn"] = turn
+        if input_hash and input_hash != state.get("last_input_hash"):
+            state["last_input_hash"] = input_hash
         for e in unconsumed_errs:
             e["consumed"] = True
 
@@ -1454,9 +1533,10 @@ class MemoryStore:
             self._save_session_state(conversation_id, state)
             return {"text": "", "items": []}
 
-        # 空库待机短路：DB 不存在且磁盘无 Markdown 时直接返回
+        # 空库待机短路：DB 不存在且磁盘无 Markdown 时直接返回（无未消化报错时保持零写入）
         if not self._has_db and not any(self._iter_markdown_files()):
-            self._save_session_state(conversation_id, state)
+            if unconsumed_errs:
+                self._save_session_state(conversation_id, state)
             return {"text": "", "items": []}
 
         self.sync_index(allow_ttl_skip=True)
@@ -1497,9 +1577,13 @@ class MemoryStore:
         used_ids = []
         for m in picked:
             k_lbl = kind_label.get(m["kind"], m["kind"])
-            sig = f" | 报错特征: {m['error_signature']}" if m["error_signature"] else ""
-            body_compact = re.sub(r"\s+", " ", m["content"]).strip()[:280]
-            block = f"- [{k_lbl}/{m['category']}] {m['title']}{sig}\n  {body_compact}"
+            tier = self._classify_recall_tier(m, user_input, error_hint)
+            if tier == "full":
+                sig = f" | 报错特征: {m['error_signature']}" if m["error_signature"] else ""
+                body_compact = re.sub(r"\s+", " ", m["content"]).strip()[:280]
+                block = f"- [{k_lbl}/{m['category']}] {m['title']}{sig}\n  {body_compact}"
+            else:
+                block = f"- [可能相关/{k_lbl}] {m['title']} (id: {m['id']}) — 如需详情请调用 mem_search"
             if sum(len(x) + 1 for x in lines) + len(block) > max_chars and len(lines) > 1:
                 break
             lines.append(block)
@@ -1510,6 +1594,90 @@ class MemoryStore:
         self._save_session_state(conversation_id, state)
         self.record_hits(used_ids)
         return {"text": "\n".join(lines), "items": [m for m in picked if m["id"] in used_ids]}
+
+    @staticmethod
+    def _extract_mistake_symptom_text(content):
+        """提取犯错记忆中的“错误现象/症状”段落，隔离根因与正确做法的泛化描述。"""
+        text = str(content or "").strip()
+        if not text:
+            return ""
+        lines = text.splitlines()
+        heading_re = re.compile(r"^#{1,6}\s+(.+?)\s*$")
+        symptom_head_re = re.compile(r"(?:错误现象|现象|报错现象|异常现象|问题现象|症状|报错)")
+        inline_sym_re = re.compile(r"^(?:错误现象|现象|报错|症状)[：:]\s*(.*)$")
+        inline_other_re = re.compile(r"^(?:根因|原因|正确做法|修复|解决方案)[：:]")
+
+        has_markdown_heading = any(heading_re.match(ln.strip()) for ln in lines)
+        collected = []
+        in_symptom = False
+        for raw_ln in lines:
+            ln = raw_ln.strip()
+            hm = heading_re.match(ln)
+            if hm:
+                in_symptom = bool(symptom_head_re.search(hm.group(1)))
+                continue
+            if inline_other_re.match(ln):
+                in_symptom = False
+                continue
+            im = inline_sym_re.match(ln)
+            if im:
+                in_symptom = True
+                if im.group(1).strip():
+                    collected.append(im.group(1).strip())
+                continue
+            if in_symptom and ln:
+                collected.append(ln)
+
+        if collected:
+            return "\n".join(collected)
+        if not has_markdown_heading:
+            return text[:180]
+        return ""
+
+    def _classify_recall_tier(self, rec, user_input, error_hint=""):
+        """方案 A 分级触发判定：高置信返回 'full'（完整摘要），中置信返回 'hint'（1 行标题目录）。"""
+        if error_hint and rec.get("kind") == "mistake":
+            return "full"
+
+        low_query = str(user_input or "").lower().strip()
+        low_err = str(error_hint or "").lower().strip()
+        terms = extract_query_terms(user_input)
+        title_low = str(rec.get("title") or "").lower()
+
+        # 1. 报错特征指纹命中 -> full
+        sig = str(rec.get("error_signature") or "").lower().strip()
+        if sig:
+            if sig in low_query or (low_err and sig in low_err):
+                return "full"
+            sig_parts = [p for p in re.split(r"[\s,;|/]+", sig) if len(p) >= 2]
+            if any(sp in low_query or (low_err and sp in low_err) for sp in sig_parts):
+                return "full"
+
+        # 2. 标题直接指名或高覆盖命中 -> full
+        if title_low and low_query and (title_low in low_query or low_query in title_low):
+            return "full"
+        title_matched = [t for t in terms if t and t in title_low]
+        title_terms = extract_query_terms(rec.get("title") or "")
+        if len(title_matched) >= 2 or (title_terms and len(title_matched) / len(title_terms) >= 0.5):
+            return "full"
+
+        # 3. mistake 专属：仅当命中“错误现象”段落特征词时才升为 full；仅命中根因/做法正文时降为 hint
+        if rec.get("kind") == "mistake":
+            symptom_low = self._extract_mistake_symptom_text(rec.get("content") or "").lower()
+            if symptom_low and terms:
+                sym_matched = [t for t in terms if t in symptom_low]
+                has_tech_ascii = any(re.fullmatch(r"[a-z0-9_.-]{3,}", t) for t in sym_matched)
+                if len(sym_matched) >= 2 or (len(sym_matched) >= 1 and has_tech_ascii):
+                    return "full"
+            return "hint"
+
+        # 4. long_term / rp：命中标签、标题词或高置信总分 -> full，否则 hint
+        rec_tags_low = [t.lower() for t in (rec.get("tags") or [])]
+        if any(t and (t in low_query or t in terms) for t in rec_tags_low):
+            return "full"
+        if title_matched or float(rec.get("score") or 0.0) >= 0.65:
+            return "full"
+        return "hint"
 
     # ==================== AGENTS.md 改进建议草稿 ====================
 
