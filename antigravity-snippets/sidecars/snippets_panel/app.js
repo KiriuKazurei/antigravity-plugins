@@ -1,10 +1,33 @@
-import {
-  App,
-  applyDocumentTheme,
-  applyHostStyleVariables,
-} from '@modelcontextprotocol/ext-apps';
+(function () {
+'use strict';
 
-const app = new App({ name: 'Antigravity Snippets', version: '2.0.0' }, {});
+// Native Sidecar App Shim
+const app = {
+  async callServerTool({ name, arguments: args }) {
+    const fetcher = window.sidecar && typeof window.sidecar.fetch === 'function'
+      ? window.sidecar.fetch.bind(window.sidecar)
+      : window.fetch.bind(window);
+    const resp = await fetcher('/api/tool', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name, arguments: args || {} }),
+    });
+    return resp.json();
+  },
+  canSendMessage() {
+    return Boolean(window.sidecar && window.sidecar.agent && typeof window.sidecar.agent.sendMessage === 'function');
+  },
+  async sendMessage(text) {
+    if (this.canSendMessage()) {
+      return window.sidecar.agent.sendMessage(text);
+    }
+    if (navigator.clipboard && text) {
+      await navigator.clipboard.writeText(text);
+      return 'copied';
+    }
+    throw new Error('当前环境不支持直接发送到对话');
+  },
+};
 
 const state = {
   snippets: [],
@@ -17,7 +40,6 @@ const state = {
   confirmDelete: false,
   toast: '',
   toastTimer: null,
-  hasToolResult: false,
 };
 
 function escapeHtml(s) {
@@ -35,7 +57,7 @@ function showToast(msg) {
     state.toast = '';
     const el = document.getElementById('sn-toast');
     if (el) el.classList.remove('show');
-  }, 2000);
+  }, 2200);
   const el = document.getElementById('sn-toast');
   if (el) {
     el.textContent = msg;
@@ -48,6 +70,17 @@ async function callTool(name, args = {}) {
   if (res?.isError) throw new Error(res?.content?.[0]?.text || '调用失败');
   if (res?.structuredContent) return res.structuredContent;
   return JSON.parse(res?.content?.[0]?.text || '{}');
+}
+
+function resolveTemplateContent(raw) {
+  const now = new Date();
+  const pad = (n) => String(n).padStart(2, '0');
+  const dateStr = `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}`;
+  const timeStr = `${pad(now.getHours())}:${pad(now.getMinutes())}`;
+  return String(raw || '')
+    .replace(/\{\{date\}\}/gi, dateStr)
+    .replace(/\{\{time\}\}/gi, timeStr)
+    .replace(/\{\{\$cursor\}\}/gi, '');
 }
 
 function applyPayload(data) {
@@ -125,19 +158,20 @@ function renderDetail() {
   el.innerHTML = `
     <div class="sn-form-row">
       <input class="sn-input" id="sn-f-title" value="${escapeHtml(d.title)}" placeholder="模板标题" />
-      <input class="sn-input" id="sn-f-alias" value="${escapeHtml(d.alias)}" placeholder="触发别名 (如 cr)" />
+      <input class="sn-input" id="sn-f-alias" value="${escapeHtml(d.alias)}" placeholder="别名 (如 cr)" />
       <input class="sn-input" id="sn-f-cat" value="${escapeHtml(d.category)}" placeholder="分类" />
     </div>
     <div style="display:flex;gap:8px;align-items:center">
       <input class="sn-input" id="sn-f-tags" style="flex:1" value="${escapeHtml(d.tagsStr || '')}" placeholder="标签（逗号分隔，如 review, debug）" />
-      <label style="display:inline-flex;align-items:center;gap:4px;font-size:12px;cursor:pointer">
+      <label style="display:inline-flex;align-items:center;gap:4px;font-size:12px;cursor:pointer;white-space:nowrap">
         <input type="checkbox" id="sn-f-pin" ${d.pinned ? 'checked' : ''} /> 置顶
       </label>
     </div>
-    <textarea class="sn-textarea" id="sn-f-content" placeholder="输入 Prompt 模板正文，支持 {{$cursor}} 光标锚点…">${escapeHtml(d.content)}</textarea>
+    <textarea class="sn-textarea" id="sn-f-content" placeholder="输入 Prompt 模板正文，支持 {{date}}、{{time}} 与 {{$cursor}}…">${escapeHtml(d.content)}</textarea>
     <div style="display:flex;gap:8px;flex-wrap:wrap">
-      <button type="button" class="sn-btn primary" id="sn-save-btn">保存模板</button>
+      <button type="button" class="sn-btn primary" id="sn-send-btn">发送到对话</button>
       <button type="button" class="sn-btn" id="sn-copy-btn">复制正文</button>
+      <button type="button" class="sn-btn" id="sn-save-btn">保存模板</button>
       <div class="sn-spacer"></div>
       ${
         d.id
@@ -167,10 +201,10 @@ function mountShellOnce() {
     <div class="sn-shell">
       <div class="sn-top">
         <span class="sn-title">Prompt 模板库</span>
-        <input class="sn-input" id="sn-search" style="width:220px" placeholder="搜索标题、#别名 或内容…" />
+        <input class="sn-input" id="sn-search" style="flex:1;min-width:140px;max-width:240px" placeholder="搜索标题、#别名 或内容…" />
         <div class="sn-spacer"></div>
-        <button type="button" class="sn-btn primary" id="sn-new-btn">+ 新建模板</button>
-        <button type="button" class="sn-btn" id="sn-refresh-btn">↻</button>
+        <button type="button" class="sn-btn primary" id="sn-new-btn">+ 新建</button>
+        <button type="button" class="sn-btn" id="sn-refresh-btn" title="刷新">↻</button>
       </div>
       <div class="sn-cats" id="sn-cats"></div>
       <div class="sn-main">
@@ -198,6 +232,17 @@ function mountShellOnce() {
       return refresh();
     }
     if (btn.hasAttribute('data-id')) return selectSnippet(btn.getAttribute('data-id'));
+    if (btn.id === 'sn-send-btn') {
+      const content = resolveTemplateContent(document.getElementById('sn-f-content')?.value || '');
+      if (!content.trim()) return showToast('模板正文为空');
+      try {
+        const res = await app.sendMessage(content);
+        showToast(res === 'copied' ? '已复制到剪贴板（直接粘贴发送）' : '已发送到当前对话');
+      } catch (err) {
+        showToast(err.message);
+      }
+      return;
+    }
     if (btn.id === 'sn-save-btn') {
       const title = document.getElementById('sn-f-title')?.value || '';
       const alias = document.getElementById('sn-f-alias')?.value || '';
@@ -225,7 +270,7 @@ function mountShellOnce() {
       return;
     }
     if (btn.id === 'sn-copy-btn') {
-      const content = document.getElementById('sn-f-content')?.value || '';
+      const content = resolveTemplateContent(document.getElementById('sn-f-content')?.value || '');
       try {
         await navigator.clipboard.writeText(content);
         showToast('已复制到剪贴板');
@@ -257,31 +302,11 @@ function mountShellOnce() {
   });
 }
 
-function applyTheme(ctx) {
-  if (!ctx) return;
-  if (ctx.theme) applyDocumentTheme(ctx.theme);
-  if (ctx.styles?.variables) applyHostStyleVariables(ctx.styles.variables);
-}
-
-app.ontoolinput = () => {};
-app.ontoolresult = (res) => {
-  if (res?.structuredContent) {
-    state.hasToolResult = true;
-    applyPayload(res.structuredContent);
-  }
-};
-app.onhostcontextchanged = (ctx) => applyTheme(ctx);
-
 async function bootstrap() {
   mountShellOnce();
   renderDetail();
-  try {
-    await app.connect();
-    applyTheme(app.getHostContext());
-    if (!state.hasToolResult) await refresh();
-  } catch (err) {
-    showToast(`连接宿主失败: ${err.message}`);
-  }
+  await refresh();
 }
 
 bootstrap();
+})();

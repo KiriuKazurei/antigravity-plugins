@@ -1,17 +1,26 @@
-import {
-  App,
-  applyDocumentTheme,
-  applyHostStyleVariables,
-} from '@modelcontextprotocol/ext-apps';
+(function () {
+'use strict';
 
-const app = new App({ name: 'Antigravity Notifier', version: '2.0.0' }, {});
+// Native Sidecar App Shim
+const app = {
+  async callServerTool({ name, arguments: args }) {
+    const fetcher = window.sidecar && typeof window.sidecar.fetch === 'function'
+      ? window.sidecar.fetch.bind(window.sidecar)
+      : window.fetch.bind(window);
+    const resp = await fetcher('/api/tool', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name, arguments: args || {} }),
+    });
+    return resp.json();
+  },
+};
 
 const state = {
   config: null,
   logs: [],
   toast: '',
   toastTimer: null,
-  hasToolResult: false,
 };
 
 function escapeHtml(s) {
@@ -167,37 +176,17 @@ function render() {
   };
 }
 
-function applyTheme(ctx) {
-  if (!ctx) return;
-  if (ctx.theme) applyDocumentTheme(ctx.theme);
-  if (ctx.styles?.variables) applyHostStyleVariables(ctx.styles.variables);
-}
-
-app.ontoolinput = () => {};
-app.ontoolresult = (res) => {
-  if (res?.structuredContent) {
-    state.hasToolResult = true;
-    state.config = res.structuredContent.config;
-    state.logs = res.structuredContent.logs || [];
-    render();
-  }
-};
-app.onhostcontextchanged = (ctx) => applyTheme(ctx);
-
 async function bootstrap() {
   render();
   try {
-    await app.connect();
-    applyTheme(app.getHostContext());
-    if (!state.hasToolResult) {
-      const data = await callTool('app_get_state', {});
-      state.config = data.config;
-      state.logs = data.logs || [];
-      render();
-    }
+    const data = await callTool('app_get_state', {});
+    state.config = data.config;
+    state.logs = data.logs || [];
+    render();
   } catch (err) {
-    showToast(`连接宿主失败: ${err.message}`);
+    showToast(`加载配置失败: ${err.message}`);
   }
 }
 
 bootstrap();
+})();

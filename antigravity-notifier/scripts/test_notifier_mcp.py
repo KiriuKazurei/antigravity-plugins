@@ -20,15 +20,24 @@ class TestNotifierMcpApp(unittest.TestCase):
         notifier_mcp.FALLBACK_CONFIG_PATH = self.old_fb
         self.tmp.cleanup()
 
-    def test_entrypoint_is_global_only_and_html_reads(self):
+    def test_sidecar_manifest_and_assets(self):
+        import json
+
         tlist = notifier_mcp.handle_rpc_request({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}})
         tools = {t["name"]: t for t in tlist["result"]["tools"]}
-        self.assertEqual(tools["open_panel"]["_meta"]["ui"]["resourceUri"], "ui://notifier/app.html")
+        self.assertIn("open_panel", tools)
+        self.assertNotIn("_meta", tools["open_panel"])
 
-        rread = notifier_mcp.handle_rpc_request(
-            {"jsonrpc": "2.0", "id": 2, "method": "resources/read", "params": {"uri": "ui://notifier/app.html"}}
-        )
-        self.assertIn("<!doctype html>", rread["result"]["contents"][0]["text"].lower())
+        sc_dir = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "sidecars", "notifier_panel")
+        manifest_path = os.path.join(sc_dir, "sidecar.json")
+        self.assertTrue(os.path.isfile(manifest_path))
+        with open(manifest_path, "r", encoding="utf-8") as f:
+            sc = json.load(f)
+        self.assertTrue(sc.get("has_web_ui"))
+        views = (sc.get("ui_config") or {}).get("views") or []
+        self.assertTrue(any(v.get("entrypoint") == "SIDECAR_UI_ENTRYPOINT_AUX_PANE" for v in views))
+        self.assertTrue(os.path.isfile(os.path.join(sc_dir, "main.mjs")))
+        self.assertTrue(os.path.isfile(os.path.join(sc_dir, "app.js")))
 
     def test_save_config(self):
         res = notifier_mcp.handle_rpc_request(

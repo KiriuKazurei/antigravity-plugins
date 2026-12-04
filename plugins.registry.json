@@ -23,25 +23,13 @@
     },
     {
       "dir": "antigravity-snippets",
-      "kind": "hybrid",
-      "needsHostLoader": true,
-      "mcp": {
-        "serverKey": "snippets",
-        "script": "scripts/snippets_mcp.py",
-        "resourceUri": "ui://snippets/app.html",
-        "entrypoints": []
-      }
+      "kind": "sidecar-mcp",
+      "needsHostLoader": false
     },
     {
       "dir": "antigravity-notifier",
-      "kind": "hybrid",
-      "needsHostLoader": true,
-      "mcp": {
-        "serverKey": "notifier",
-        "script": "scripts/notifier_mcp.py",
-        "resourceUri": "ui://notifier/app.html",
-        "entrypoints": []
-      }
+      "kind": "sidecar-mcp",
+      "needsHostLoader": false
     },
     {
       "dir": "antigravity-usage-dashboard",

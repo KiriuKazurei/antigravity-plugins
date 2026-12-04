@@ -260,16 +260,13 @@ TOOLS = [
     {
         "name": "open_panel",
         "title": "模板库",
-        "description": "在 Antigravity 左侧栏原生打开 Prompt 模板库管理面板。",
+        "description": "返回原生右侧栏 Prompt 模板库 Sidecar 面板入口链接与当前模板统计。",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "query": {"type": "string", "description": "可选：初始搜索关键词"},
                 "category": {"type": "string", "description": "可选：初始分类过滤"},
             },
-        },
-        "_meta": {
-            "ui": {"resourceUri": SNIPPETS_APP_URI},
         },
     },
     {
@@ -413,7 +410,8 @@ def handle_rpc_request(msg):
         try:
             payload = handler(arguments)
             text_out = (
-                f"已打开 Prompt 模板库，共 {payload.get('totalCount', 0)} 个模板。"
+                f"Prompt 模板库共 {payload.get('totalCount', 0)} 个模板。\n"
+                f"点击打开右侧栏原生面板：[模板库](sidecar://antigravity-snippets/snippets_panel/)"
                 if name == "open_panel"
                 else json.dumps(payload, ensure_ascii=False, indent=2)
             )
