@@ -116,6 +116,68 @@ class TestContextDoctorMcpApp(unittest.TestCase):
             snap = cd_mcp.build_snapshot()
             self.assertEqual(snap["active"]["health"]["level"], "unknown")
 
+    def test_switch_session_by_cascade_id_and_sidecar_hooks(self):
+        def fake_ls(method, payload=None, timeout=4.0):
+            if method == "GetAllCascadeTrajectories":
+                return {
+                    "trajectorySummaries": {
+                        "cid-new": {
+                            "summary": "Active Session",
+                            "status": "RUNNING",
+                            "stepCount": 8,
+                            "lastModifiedTime": "2026-12-02T10:00:00Z",
+                        },
+                        "cid-old": {
+                            "summary": "Historical Session",
+                            "status": "IDLE",
+                            "stepCount": 3,
+                            "lastModifiedTime": "2026-12-01T10:00:00Z",
+                        },
+                    }
+                }
+            if method == "GetCascadeTrajectoryGeneratorMetadata":
+                cid = (payload or {}).get("cascadeId")
+                tokens = 12345 if cid == "cid-old" else 99999
+                return {
+                    "generatorMetadata": [
+                        {
+                            "chatModel": {
+                                "model": "Gemini 4 Neon",
+                                "usage": {"inputTokens": tokens, "cacheReadTokens": 0, "outputTokens": 200},
+                            }
+                        }
+                    ]
+                }
+            if method == "GetCascadeTrajectory":
+                return {"trajectory": {"trajectorySteps": []}}
+            return {}
+
+        with patch.object(cd_mcp, "call_ls_rpc", side_effect=fake_ls):
+            resp = cd_mcp.handle_rpc_request(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 6,
+                    "method": "tools/call",
+                    "params": {"name": "app_snapshot", "arguments": {"cascade_id": "cid-old"}},
+                }
+            )
+            self.assertFalse(resp["result"]["isError"])
+            sc = resp["result"]["structuredContent"]
+            self.assertEqual(sc["active"]["cascadeId"], "cid-old")
+            self.assertEqual(sc["active"]["title"], "Historical Session")
+            self.assertEqual(sc["active"]["latestContextTokens"], 12345)
+
+        sc_dir = os.path.join(
+            os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "sidecars", "context_doctor_panel"
+        )
+        with open(os.path.join(sc_dir, "app.js"), "r", encoding="utf-8") as f:
+            app_js = f.read()
+        with open(os.path.join(sc_dir, "main.mjs"), "r", encoding="utf-8") as f:
+            main_mjs = f.read()
+        self.assertIn("window.sidecar.conversationId", app_js)
+        self.assertIn("syncHostConversation", app_js)
+        self.assertIn("app.config?.conversationId", main_mjs)
+
 
 if __name__ == "__main__":
     unittest.main()

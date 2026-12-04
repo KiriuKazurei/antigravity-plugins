@@ -1,7 +1,7 @@
 {
   "name": "antigravity-notifier",
   "displayName": "Antigravity 任务通知与远程推送",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "实时监听任务完成、等待用户授权及异常中断，提供桌面系统弹窗、Web Audio 提示音、标题闪烁提醒及飞书/企业微信/Discord/Telegram Webhook 远程推送。",
   "author": "Antigravity Community",
   "uiScripts": [

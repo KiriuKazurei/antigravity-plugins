@@ -1,7 +1,7 @@
 {
   "name": "antigravity-context-doctor",
   "displayName": "Antigravity 上下文洞察",
-  "version": "3.0.0",
+  "version": "3.0.1",
   "description": "面向 Antigravity 的零补丁原生 Sidecar 上下文洞察与诊断面板：2D 自适应 Treemap、重度消耗排行、多会话 Fleet 与一键 Handoff 交接。",
   "author": "Antigravity Community",
   "suggestedPrompts": [

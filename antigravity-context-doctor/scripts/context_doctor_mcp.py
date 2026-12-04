@@ -389,16 +389,64 @@ def classify_step(step, idx):
     # Local transcript.jsonl fallback entry
     if "_transcriptEntry" in step:
         entry = step["_transcriptEntry"]
-        role = str(entry.get("role") or entry.get("type") or "").lower()
+        role = str(entry.get("role") or "").lower()
+        etype = str(entry.get("type") or "").upper()
+        source = str(entry.get("source") or "").upper()
+        content = str(entry.get("content") or entry.get("text") or "")
         text = json.dumps(entry, ensure_ascii=False)
         est = estimate_tokens(text)
         cat = "assistant"
         badge = "AI"
         title = f"Step #{idx + 1}"
         file_path = ""
-        if "user" in role:
+
+        if "user" in role or etype == "USER_INPUT" or source.startswith("USER"):
             cat, badge = "user", "user"
-            title = str(entry.get("text") or entry.get("content") or title)[:72]
+            m_req = re.search(r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", content, re.S)
+            raw_title = m_req.group(1) if m_req else content
+            title = raw_title.replace("\n", " ").strip()[:72] or "用户输入"
+        elif etype == "SYSTEM_MESSAGE" or source.startswith("SYSTEM"):
+            cat, badge = "system_overhead", "sys"
+            title = "系统注入上下文"
+        elif etype == "PLANNER_RESPONSE":
+            tcalls = entry.get("tool_calls") if isinstance(entry.get("tool_calls"), list) else []
+            if tcalls:
+                first_tc = tcalls[0] if isinstance(tcalls[0], dict) else {}
+                tc_name = str(first_tc.get("name") or "tool")
+                tc_args = first_tc.get("args") if isinstance(first_tc.get("args"), dict) else {}
+                low_tc = tc_name.lower()
+                if any(k in low_tc for k in ("read", "view", "grep", "find", "list", "search")):
+                    cat, badge = "file_read", "read"
+                elif any(k in low_tc for k in ("edit", "write", "replace", "patch")):
+                    cat, badge = "file_edit", "edit"
+                elif any(k in low_tc for k in ("command", "run", "shell", "terminal")):
+                    cat, badge = "command", "cmd"
+                elif any(k in low_tc for k in ("mcp", "subagent", "browser", "agent")):
+                    cat, badge = "agent_tool", "agent"
+                else:
+                    cat, badge = "assistant", "AI"
+                raw_path = str(tc_args.get("Path") or tc_args.get("path") or tc_args.get("targetFile") or "").strip().strip('"')
+                if raw_path:
+                    file_path = raw_path
+                    norm_fp, _ = _normalize_file_path_and_uri(raw_path)
+                    title = os.path.basename(norm_fp) or tc_name
+                else:
+                    raw_cmd = str(tc_args.get("CommandLine") or tc_args.get("command") or "").strip().strip('"')
+                    title = raw_cmd[:72] if raw_cmd else tc_name
+            else:
+                cat, badge = "assistant", "AI"
+                raw_resp = str(entry.get("response") or entry.get("thinking") or content or "AI 回复")
+                title = raw_resp.replace("\n", " ").strip()[:72]
+        elif etype == "GENERIC":
+            if "Command exited with code" in content or "Command output:" in content:
+                cat, badge = "command", "cmd"
+                title = "终端命令输出"
+            elif "Showing lines " in content or "Partial read (" in content:
+                cat, badge = "file_read", "read"
+                title = "文件读取内容"
+            else:
+                cat, badge = "agent_tool", "tool"
+                title = f"工具返回 #{idx + 1}"
         elif "tool" in role or "function" in role:
             name = str(entry.get("name") or entry.get("tool") or "tool")
             low_name = name.lower()
@@ -486,6 +534,35 @@ def classify_step(step, idx):
         "filePath": file_path,
         "preview": text[:240],
     }
+
+
+def extract_generator_calls_from_transcript(raw_steps):
+    gen_list = []
+    for step in raw_steps or []:
+        if not isinstance(step, dict) or "_transcriptEntry" not in step:
+            continue
+        entry = step["_transcriptEntry"]
+        if not isinstance(entry, dict):
+            continue
+        inp = int(parse_num(entry.get("input_tokens") or entry.get("inputTokens")))
+        cache_read = int(parse_num(entry.get("cache_read_tokens") or entry.get("cacheReadTokens")))
+        out = int(parse_num(entry.get("output_tokens") or entry.get("outputTokens")))
+        if inp <= 0 and cache_read <= 0 and out <= 0:
+            continue
+        model = str(entry.get("model") or "")
+        # transcript.jsonl 中 input_tokens 为未命中缓存的增量输入，总上下文 = input_tokens + cache_read_tokens
+        total_ctx = inp + cache_read
+        gen_list.append({
+            "chatModel": {
+                "model": model,
+                "usage": {
+                    "inputTokens": total_ctx if "claude" not in model.lower() else inp,
+                    "cacheReadTokens": cache_read,
+                    "outputTokens": out,
+                },
+            }
+        })
+    return gen_list
 
 
 def analyze_generator_calls(gen_list):
@@ -640,6 +717,12 @@ def build_snapshot(cascade_id=None, prefs=None):
                 raw_steps = local_steps
                 rpc_diag["steps"] = f"transcript({len(local_steps)})"
 
+    if not gen_list and raw_steps:
+        transcript_gens = extract_generator_calls_from_transcript(raw_steps)
+        if transcript_gens:
+            gen_list = transcript_gens
+            rpc_diag["gen"] = f"transcript({len(transcript_gens)})"
+
     gen_stats = analyze_generator_calls(gen_list)
     classified = [c for c in (classify_step(s, i) for i, s in enumerate(raw_steps)) if c]
 
@@ -786,9 +869,29 @@ def tool_context_doctor_summary(args):
     }
 
 
+def _write_session_probe(args, snap):
+    try:
+        probe_dir = os.path.dirname(get_config_path())
+        probe_path = os.path.join(probe_dir, "session_probe.json")
+        probe = {
+            "tsMs": int(time.time() * 1000),
+            "receivedCascadeId": str(args.get("cascade_id") or ""),
+            "resolvedCascadeId": str((snap.get("active") or {}).get("cascadeId") or ""),
+            "resolvedTitle": str((snap.get("active") or {}).get("title") or ""),
+            "envConversationId": str(os.environ.get("ANTIGRAVITY_CONVERSATION_ID") or ""),
+            "hasLsAddress": bool((os.environ.get("ANTIGRAVITY_LS_ADDRESS") or "").strip()),
+            "clientDiag": args.get("_diag") if isinstance(args.get("_diag"), dict) else None,
+        }
+        atomic_write_text(probe_path, json.dumps(probe, ensure_ascii=False, indent=2) + "\n")
+    except Exception:
+        pass
+
+
 def tool_cd_app_snapshot(args):
     args = args if isinstance(args, dict) else {}
-    return build_snapshot(cascade_id=args.get("cascade_id"))
+    snap = build_snapshot(cascade_id=args.get("cascade_id"))
+    _write_session_probe(args, snap)
+    return snap
 
 
 def tool_cd_app_save_prefs(args):

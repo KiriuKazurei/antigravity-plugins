@@ -61,10 +61,116 @@ const CAT_META = {
   agent_tool: { label: 'Subagent/MCP', color: 'var(--rose)' },
 };
 
+const APP_VERSION = '3.0.2';
+const UUID_LIKE_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+let lastMsgConvId = '';
+const recentMsgTrace = [];
+
+function pickConvIdFromObj(obj, depth = 0) {
+  if (!obj || typeof obj !== 'object' || depth > 2) return '';
+  for (const key of ['conversationId', 'conversation_id', 'cascadeId', 'cascade_id']) {
+    const val = obj[key];
+    if (typeof val === 'string' && val.trim()) return val.trim();
+  }
+  if (obj.params && typeof obj.params === 'object') {
+    const nested = pickConvIdFromObj(obj.params, depth + 1);
+    if (nested) return nested;
+  }
+  if (obj.payload && typeof obj.payload === 'object') {
+    const nested = pickConvIdFromObj(obj.payload, depth + 1);
+    if (nested) return nested;
+  }
+  if (obj.context && typeof obj.context === 'object') {
+    const nested = pickConvIdFromObj(obj.context, depth + 1);
+    if (nested) return nested;
+  }
+  return '';
+}
+
+function getSidecarKeys() {
+  try {
+    const sc = window.sidecar;
+    if (!sc || typeof sc !== 'object') return [];
+    const keys = new Set(Object.keys(sc));
+    const proto = Object.getPrototypeOf(sc);
+    if (proto && proto !== Object.prototype) {
+      for (const k of Object.getOwnPropertyNames(proto)) {
+        if (k !== 'constructor') keys.add(k);
+      }
+    }
+    return [...keys].slice(0, 20);
+  } catch {
+    return [];
+  }
+}
+
+function getUrlConversationId() {
+  try {
+    const sp = new URLSearchParams(window.location.search || '');
+    const q = (sp.get('conversationId') || sp.get('cascadeId') || '').trim();
+    if (q) return q;
+    const hash = String(window.location.hash || '');
+    const qi = hash.indexOf('?');
+    if (qi >= 0) {
+      const hp = new URLSearchParams(hash.slice(qi + 1));
+      const hq = (hp.get('conversationId') || hp.get('cascadeId') || '').trim();
+      if (hq) return hq;
+    }
+  } catch {}
+  return '';
+}
+
+function getSidecarConversationId() {
+  try {
+    const sc = window.sidecar;
+    if (!sc || typeof sc !== 'object') return '';
+    if (typeof sc.conversationId === 'string' && sc.conversationId.trim()) {
+      return sc.conversationId.trim();
+    }
+    if (typeof sc.getConversationId === 'function') {
+      const v = sc.getConversationId();
+      if (typeof v === 'string' && v.trim()) return v.trim();
+    }
+    if (typeof sc.cascadeId === 'string' && sc.cascadeId.trim()) {
+      return sc.cascadeId.trim();
+    }
+    if (sc.context && typeof sc.context.conversationId === 'string' && sc.context.conversationId.trim()) {
+      return sc.context.conversationId.trim();
+    }
+  } catch {}
+  return '';
+}
+
+function getHostConversationId() {
+  return getSidecarConversationId() || lastMsgConvId || getUrlConversationId() || '';
+}
+
+function collectSessionDiag(reqCid) {
+  return {
+    appVer: APP_VERSION,
+    hasSidecar: Boolean(window.sidecar),
+    sidecarKeys: getSidecarKeys(),
+    sidecarConvId: getSidecarConversationId(),
+    urlConvId: getUrlConversationId(),
+    msgConvId: lastMsgConvId,
+    hostCascadeId: state.hostCascadeId,
+    manualCascadeId: state.manualCascadeId,
+    reqCid: reqCid || '',
+    href: String(window.location.href || '').slice(0, 160),
+    innerSize: `${window.innerWidth}x${window.innerHeight}`,
+    recentMsgs: recentMsgTrace.slice(-5),
+  };
+}
+
+function isPaneHidden() {
+  return document.hidden || window.innerWidth === 0 || window.innerHeight === 0;
+}
+
 const state = {
   snapshot: null,
   activeTab: 'overview', // overview | hitters | fleet | global | handoff
-  selectedCascadeId: '',
+  hostCascadeId: '', // 宿主当前激活对话 ID（随 Antigravity 切换 session 自动更新）
+  manualCascadeId: '', // 用户在全局/编队手动点选查看的历史会话 ID（为空时自动跟随宿主）
   treemapMode: 'window', // window | used
   catFilter: 'all',
   hitterQuery: '',
@@ -79,6 +185,12 @@ const state = {
   hasToolResult: false,
   treemapWidth: 420,
 };
+
+function getTargetCascadeId() {
+  return state.manualCascadeId || state.hostCascadeId || getHostConversationId() || '';
+}
+
+let wasPaneHidden = isPaneHidden();
 
 let treemapResizeObserver = null;
 let resizeRaf = 0;
@@ -118,6 +230,17 @@ function getTreemapHeight(itemCount, width) {
   const base = width < 320 ? 196 : 188;
   if (itemCount <= 3) return base;
   return Math.min(276, base + (itemCount - 3) * 20);
+}
+
+function squarifyWorst(rowAreas, shortSide) {
+  if (!rowAreas.length || shortSide <= 0) return Infinity;
+  const s = rowAreas.reduce((a, b) => a + b, 0);
+  const rMax = Math.max(...rowAreas);
+  const rMin = Math.min(...rowAreas);
+  if (s <= 0 || rMin <= 0) return Infinity;
+  const s2 = s * s;
+  const w2 = shortSide * shortSide;
+  return Math.max((w2 * rMax) / s2, s2 / (w2 * rMin));
 }
 
 function squarifyLayoutRect(weightedItems, x0, y0, width, height) {
@@ -311,8 +434,10 @@ async function refreshSnapshot(cascadeId, { force = false } = {}) {
   const seq = ++state.reqSeq;
   state.fetching = true;
   try {
-    const cid = cascadeId !== undefined ? cascadeId : state.selectedCascadeId;
-    const data = await callTool('app_snapshot', cid ? { cascade_id: cid } : {});
+    const cid = cascadeId !== undefined ? cascadeId : getTargetCascadeId();
+    const payload = { _diag: collectSessionDiag(cid) };
+    if (cid) payload.cascade_id = cid;
+    const data = await callTool('app_snapshot', payload);
     if (seq !== state.reqSeq) return;
     applySnapshot(data);
     render();
@@ -323,9 +448,37 @@ async function refreshSnapshot(cascadeId, { force = false } = {}) {
   }
 }
 
+function resetSessionViewState() {
+  state.catFilter = 'all';
+  state.hitterQuery = '';
+  state.handoffDirty = false;
+  state.handoffDraft = '';
+}
+
+function syncHostConversation({ forceRefresh = false } = {}) {
+  const hostConv = getHostConversationId();
+  if (hostConv && hostConv !== state.hostCascadeId) {
+    state.hostCascadeId = hostConv;
+    // 宿主切换 session 时自动解除历史会话手动锁定，立即跟随新 session
+    state.manualCascadeId = '';
+    resetSessionViewState();
+    refreshSnapshot(hostConv, { force: true });
+    return true;
+  }
+  if (forceRefresh) {
+    refreshSnapshot(getTargetCascadeId(), { force: true });
+    return true;
+  }
+  return false;
+}
+
 async function openFileInNativeTab(fileUri) {
   if (!fileUri) return;
   try {
+    if (window.sidecar?.ui && typeof window.sidecar.ui.toggleAuxPane === 'function') {
+      await window.sidecar.ui.toggleAuxPane({ tabType: 'fileView', uri: fileUri });
+      return;
+    }
     const res = await app.request(
       {
         method: 'com.google.antigravity/toggle-aux-pane',
@@ -602,6 +755,10 @@ function render() {
     else if (state.activeTab === 'handoff') bodyHtml = renderHandoff();
   }
 
+  const isViewingOther = Boolean(
+    state.manualCascadeId && state.hostCascadeId && state.manualCascadeId !== state.hostCascadeId
+  );
+
   root.innerHTML = `
     <div class="cd-shell">
       <div class="cd-topbar">
@@ -609,6 +766,7 @@ function render() {
           <div class="cd-sess-title">${escapeHtml(a?.title || '上下文洞察')}</div>
         </div>
         <div class="cd-actions">
+          ${isViewingOther ? '<button type="button" class="cd-btn" id="cd-back-host-btn" title="返回当前对话的上下文">← 当前</button>' : ''}
           ${a ? `<span class="cd-model-pill">${escapeHtml(a.model)} · ${fmtTokens(a.windowLimit)}</span>` : ''}
           <button type="button" class="cd-btn icon" id="cd-refresh-btn" title="刷新">↻</button>
           <button type="button" class="cd-btn icon" id="cd-settings-btn" title="设置">⚙</button>
@@ -631,6 +789,10 @@ function render() {
               <div class="cd-setting-row">
                 <span>诊断状态</span>
                 <span class="cd-mono">traj:${escapeHtml(a?.rpcDiag?.traj || '-')} · gen:${escapeHtml(a?.rpcDiag?.gen || '-')} · steps:${escapeHtml(a?.rpcDiag?.steps || '-')}</span>
+              </div>
+              <div class="cd-setting-row">
+                <span>会话追踪 (${APP_VERSION})</span>
+                <span class="cd-mono">host:${escapeHtml((getHostConversationId() || 'none').slice(0, 8))} · act:${escapeHtml((a?.cascadeId || 'none').slice(0, 8))} · keys:${escapeHtml(getSidecarKeys().join(',') || 'none')}</span>
               </div>
             </div>`
           : ''
@@ -700,7 +862,15 @@ function observeTreemapResize() {
 
 function bindEvents() {
   const refBtn = document.getElementById('cd-refresh-btn');
-  if (refBtn) refBtn.onclick = () => refreshSnapshot(undefined, { force: true });
+  if (refBtn) refBtn.onclick = () => syncHostConversation({ forceRefresh: true });
+  const backHostBtn = document.getElementById('cd-back-host-btn');
+  if (backHostBtn) {
+    backHostBtn.onclick = () => {
+      state.manualCascadeId = '';
+      resetSessionViewState();
+      refreshSnapshot(getTargetCascadeId(), { force: true });
+    };
+  }
   observeTreemapResize();
 
   const setBtn = document.getElementById('cd-settings-btn');
@@ -716,7 +886,7 @@ function bindEvents() {
       const pct = Number(btn.getAttribute('data-warn-pct'));
       try {
         const snap = await callTool('app_save_prefs', {
-          cascade_id: state.selectedCascadeId || undefined,
+          cascade_id: getTargetCascadeId() || undefined,
           prefs: { warnThresholdPct: pct },
         });
         applySnapshot(snap);
@@ -768,10 +938,13 @@ function bindEvents() {
 
   document.querySelectorAll('[data-inspect-cid]').forEach((btn) => {
     btn.onclick = () => {
-      state.selectedCascadeId = btn.getAttribute('data-inspect-cid') || '';
+      const targetCid = (btn.getAttribute('data-inspect-cid') || '').trim();
+      const hostConv = getHostConversationId();
+      if (hostConv) state.hostCascadeId = hostConv;
+      state.manualCascadeId = targetCid && targetCid !== state.hostCascadeId ? targetCid : '';
       state.activeTab = 'overview';
-      state.handoffDirty = false;
-      refreshSnapshot(state.selectedCascadeId);
+      resetSessionViewState();
+      refreshSnapshot(targetCid || getTargetCascadeId(), { force: true });
     };
   });
 
@@ -834,7 +1007,10 @@ function applyThemeFromContext(ctx) {
 // Register handlers BEFORE connect()
 app.ontoolinput = ({ arguments: args } = {}) => {
   if (args && typeof args === 'object' && typeof args.cascade_id === 'string') {
-    state.selectedCascadeId = args.cascade_id;
+    const cid = args.cascade_id.trim();
+    const hostConv = getHostConversationId();
+    if (hostConv) state.hostCascadeId = hostConv;
+    state.manualCascadeId = cid && cid !== state.hostCascadeId ? cid : '';
   }
 };
 app.ontoolresult = (result) => {
@@ -846,23 +1022,87 @@ app.ontoolresult = (result) => {
 };
 app.onhostcontextchanged = (ctx) => applyThemeFromContext(ctx);
 
+function wakeIfVisible() {
+  if (isPaneHidden()) {
+    wasPaneHidden = true;
+    return false;
+  }
+  const woke = wasPaneHidden;
+  wasPaneHidden = false;
+  if (woke) {
+    syncHostConversation({ forceRefresh: true });
+    return true;
+  }
+  return syncHostConversation();
+}
+
 async function bootstrap() {
+  state.hostCascadeId = getHostConversationId();
   render();
   try {
     await app.connect();
     state.hostCaps = app.getHostCapabilities() || {};
     applyThemeFromContext(app.getHostContext());
     if (!state.hasToolResult && !state.snapshot) {
-      await refreshSnapshot();
+      await refreshSnapshot(getTargetCascadeId());
     } else {
       render();
     }
-    // 仅在视图可见且用户未在编辑输入框时定期轻量刷新
+
+    document.addEventListener('visibilitychange', () => {
+      wakeIfVisible();
+    });
+    window.addEventListener('resize', () => {
+      wakeIfVisible();
+    });
+    window.addEventListener('focus', () => {
+      syncHostConversation();
+    });
+    window.addEventListener('pageshow', () => {
+      wakeIfVisible();
+    });
+    window.addEventListener('message', (ev) => {
+      try {
+        const d = ev?.data;
+        if (d && typeof d === 'object') {
+          const cid = pickConvIdFromObj(d);
+          if (cid && UUID_LIKE_RE.test(cid)) {
+            lastMsgConvId = cid;
+          }
+          recentMsgTrace.push({
+            type: String(d.type || d.method || ''),
+            keys: Object.keys(d).slice(0, 8),
+            cid: cid ? cid.slice(0, 12) : '',
+          });
+          if (recentMsgTrace.length > 10) recentMsgTrace.shift();
+        }
+      } catch {}
+      // 宿主可能通过 postMessage 更新 window.sidecar.conversationId，下一拍检查并跟随切换
+      setTimeout(() => syncHostConversation(), 0);
+    });
+
+    // 极轻量内存属性监听（0 网络请求）：捕获宿主切换 session 时更新的 window.sidecar.conversationId
     setInterval(() => {
-      if (document.visibilityState !== 'visible') return;
+      if (isPaneHidden()) {
+        wasPaneHidden = true;
+        return;
+      }
+      if (wasPaneHidden) {
+        wasPaneHidden = false;
+        syncHostConversation({ forceRefresh: true });
+        return;
+      }
+      syncHostConversation();
+    }, 500);
+
+    // 仅在视图可见且用户未在编辑输入框时定期轻量刷新当前会话数据
+    setInterval(() => {
+      if (isPaneHidden()) return;
       const activeTag = document.activeElement?.tagName;
       if (activeTag === 'INPUT' || activeTag === 'TEXTAREA') return;
-      refreshSnapshot();
+      if (!syncHostConversation()) {
+        refreshSnapshot();
+      }
     }, 15000);
   } catch (err) {
     showToast(`连接宿主失败: ${err.message}`);

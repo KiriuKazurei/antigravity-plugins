@@ -139,7 +139,16 @@ process.on('SIGINT', stopWorkerGraceful);
 
 const app = new SidecarApp();
 
-app.page('/', () => readFileSync(join(__dirname, 'index.html'), 'utf-8'));
+const NO_CACHE_HEADERS = { 'Cache-Control': 'no-store, no-cache, must-revalidate' };
+
+app.page(
+  '/',
+  () =>
+    new Response(readFileSync(join(__dirname, 'index.html'), 'utf-8'), {
+      contentType: 'text/html; charset=utf-8',
+      headers: NO_CACHE_HEADERS,
+    })
+);
 
 const STATIC = {
   '/styles.css': ['styles.css', 'text/css; charset=utf-8'],
@@ -148,7 +157,11 @@ const STATIC = {
 for (const [route, [file, contentType]] of Object.entries(STATIC)) {
   app.api(
     route,
-    () => new Response(readFileSync(join(__dirname, file), 'utf-8'), { contentType }),
+    () =>
+      new Response(readFileSync(join(__dirname, file), 'utf-8'), {
+        contentType,
+        headers: NO_CACHE_HEADERS,
+      }),
     'GET'
   );
 }

@@ -1,7 +1,7 @@
 {
   "name": "antigravity-usage-dashboard",
   "displayName": "Antigravity 模型 Usage 仪表盘",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "description": "在左侧边栏底部悬浮展示模型配额（Quota）、剩余百分比、Credits 与重置倒计时。",
   "author": "Antigravity Community",
   "uiScripts": [

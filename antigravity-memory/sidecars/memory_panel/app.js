@@ -474,17 +474,49 @@
     }
   }
 
-  async function refreshState() {
-    state.loading = true;
-    renderBodyOnly();
+  function isPaneHidden() {
+    return document.hidden || window.innerWidth === 0 || window.innerHeight === 0;
+  }
+
+  let wasPaneHidden = isPaneHidden();
+  let lastRefreshAt = 0;
+  let refreshInFlight = false;
+
+  function stateSignature(items, stats, rpProfiles, activeRp) {
+    return JSON.stringify([
+      stats || {},
+      activeRp || '',
+      (rpProfiles || []).length,
+      (items || []).map((m) => [m.id, m.updated_at, m.hit_count, m.pinned, m.status]),
+    ]);
+  }
+
+  async function refreshState(opts = {}) {
+    const silent = Boolean(opts && opts.silent);
+    if (refreshInFlight) return;
+    if (silent && (state.editing || state.creatingRp || state.agentsDraft)) return;
+    refreshInFlight = true;
+    lastRefreshAt = Date.now();
+    if (!silent) {
+      state.loading = true;
+      renderBodyOnly();
+    }
+    const prevSig = stateSignature(state.items, state.stats, state.rpProfiles, state.activeRpProfile);
+    let changed = !silent;
     try {
       const res = await rpc('get_state', { limit: 300 });
       if (res && res.ok) {
-        state.items = res.items || [];
-        state.stats = res.stats || state.stats;
+        const nextItems = res.items || [];
+        const nextStats = res.stats || state.stats;
+        const nextRpProfiles = (res.rp && res.rp.profiles) || [];
+        const nextActiveRp = (res.rp && res.rp.activeRpProfile) || '';
+        const nextSig = stateSignature(nextItems, nextStats, nextRpProfiles, nextActiveRp);
+        state.items = nextItems;
+        state.stats = nextStats;
         state.config = res.config || state.config;
-        state.rpProfiles = (res.rp && res.rp.profiles) || [];
-        state.activeRpProfile = (res.rp && res.rp.activeRpProfile) || '';
+        state.rpProfiles = nextRpProfiles;
+        state.activeRpProfile = nextActiveRp;
+        if (nextSig !== prevSig) changed = true;
         try {
           sessionStorage.setItem(SNAPSHOT_KEY, JSON.stringify({
             items: state.items.slice(0, 120),
@@ -493,15 +525,37 @@
             activeRpProfile: state.activeRpProfile,
           }));
         } catch {}
-      } else if (res && res.error) {
+      } else if (!silent && res && res.error) {
         showToast(res.error);
       }
     } catch (err) {
-      showToast(String(err?.message || err));
+      if (!silent) showToast(String(err?.message || err));
     } finally {
+      refreshInFlight = false;
       state.loading = false;
-      renderShell();
+      if (changed) renderShell();
     }
+  }
+
+  function triggerAutoRefresh(minGapMs = 1500) {
+    if (isPaneHidden()) {
+      wasPaneHidden = true;
+      return;
+    }
+    const activeTag = document.activeElement && document.activeElement.tagName;
+    if (activeTag === 'INPUT' || activeTag === 'TEXTAREA' || activeTag === 'SELECT') return;
+    if (Date.now() - lastRefreshAt < minGapMs) return;
+    void refreshState({ silent: true });
+  }
+
+  function wakeIfVisible() {
+    if (isPaneHidden()) {
+      wasPaneHidden = true;
+      return;
+    }
+    const woke = wasPaneHidden;
+    wasPaneHidden = false;
+    if (woke) triggerAutoRefresh(600);
   }
 
   // 秒开快照
@@ -517,4 +571,20 @@
 
   renderShell();
   void refreshState();
+
+  document.addEventListener('visibilitychange', wakeIfVisible);
+  window.addEventListener('resize', wakeIfVisible);
+  window.addEventListener('focus', () => triggerAutoRefresh(1500));
+  setInterval(() => {
+    if (isPaneHidden()) {
+      wasPaneHidden = true;
+      return;
+    }
+    if (wasPaneHidden) {
+      wasPaneHidden = false;
+      triggerAutoRefresh(600);
+      return;
+    }
+    triggerAutoRefresh(12000);
+  }, 4000);
 })();

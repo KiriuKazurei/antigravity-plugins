@@ -144,7 +144,16 @@ process.on('SIGINT', stopWorkerGraceful);
 
 const app = new SidecarApp();
 
-app.page('/', () => readFileSync(join(__dirname, 'index.html'), 'utf-8'));
+const NO_CACHE_HEADERS = { 'Cache-Control': 'no-store, no-cache, must-revalidate' };
+
+app.page(
+  '/',
+  () =>
+    new Response(readFileSync(join(__dirname, 'index.html'), 'utf-8'), {
+      contentType: 'text/html; charset=utf-8',
+      headers: NO_CACHE_HEADERS,
+    })
+);
 
 const STATIC = {
   '/styles.css': ['styles.css', 'text/css; charset=utf-8'],
@@ -153,7 +162,11 @@ const STATIC = {
 for (const [route, [file, contentType]] of Object.entries(STATIC)) {
   app.api(
     route,
-    () => new Response(readFileSync(join(__dirname, file), 'utf-8'), { contentType }),
+    () =>
+      new Response(readFileSync(join(__dirname, file), 'utf-8'), {
+        contentType,
+        headers: NO_CACHE_HEADERS,
+      }),
     'GET'
   );
 }
@@ -162,18 +175,31 @@ app.api(
   '/api/health',
   () => ({
     ok: true,
+    version: '3.0.2',
     mode: 'native-sidecar',
     workerState: worker.proc ? 'active' : 'idle_standby',
+    configConversationId: typeof app.config?.conversationId === 'string' ? app.config.conversationId : '',
+    envConversationId: process.env.ANTIGRAVITY_CONVERSATION_ID || '',
   }),
   'GET'
 );
+
+const SESSION_TOOLS = new Set(['app_snapshot', 'app_save_prefs', 'open_panel', 'summary']);
 
 app.api(
   '/api/tool',
   async (data) => {
     const name = typeof data?.name === 'string' ? data.name.trim() : '';
     if (!name) return { isError: true, content: [{ type: 'text', text: 'Missing tool name' }] };
-    return callMcpTool(name, data.arguments || {});
+    const args = data?.arguments && typeof data.arguments === 'object' ? { ...data.arguments } : {};
+    if (SESSION_TOOLS.has(name) && !args.cascade_id) {
+      const fallbackConv =
+        (typeof data?.conversationId === 'string' && data.conversationId.trim()) ||
+        (typeof app.config?.conversationId === 'string' && app.config.conversationId.trim()) ||
+        '';
+      if (fallbackConv) args.cascade_id = fallbackConv;
+    }
+    return callMcpTool(name, args);
   },
   'POST'
 );
