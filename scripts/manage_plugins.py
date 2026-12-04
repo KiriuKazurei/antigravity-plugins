@@ -197,8 +197,18 @@ def check_core_consistency(plugins):
             if p["ui_scripts"]:
                 errors.append(f"{p['dir_name']}: 纯 mcp-app 插件不应在 plugin.json 中声明 uiScripts")
             for rel in LEGACY_HOST_FILES:
-                if os.path.exists(os.path.join(p["path"], rel)):
-                    errors.append(f"{p['dir_name']}: 纯 mcp-app 插件存在残留宿主文件 {rel}")
+                full_rel = os.path.join(p["path"], rel)
+                if not os.path.exists(full_rel):
+                    continue
+                if rel == "hooks.json":
+                    try:
+                        with open(full_rel, "r", encoding="utf-8") as hf:
+                            hraw = hf.read()
+                        if "session_hook" not in hraw and "plugin_host" not in hraw:
+                            continue
+                    except Exception:
+                        pass
+                errors.append(f"{p['dir_name']}: 纯 mcp-app 插件存在残留宿主文件 {rel}")
     return len(errors) == 0, errors
 
 

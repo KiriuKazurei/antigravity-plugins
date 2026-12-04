@@ -6,7 +6,15 @@ import esbuild from 'esbuild';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, '..', '..');
 
-const APPS = [];
+const APPS = [
+  {
+    name: 'antigravity-notifier',
+    title: 'Antigravity 远程推送',
+    entryJs: path.join(repoRoot, 'antigravity-notifier', 'app', 'src', 'main.js'),
+    entryCss: path.join(repoRoot, 'antigravity-notifier', 'app', 'src', 'styles.css'),
+    outHtml: path.join(repoRoot, 'antigravity-notifier', 'app', 'dist', 'app.html'),
+  },
+];
 
 function escapeInlineScript(code) {
   return code.replace(/<\/script/gi, '<\\/script');

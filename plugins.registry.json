@@ -28,8 +28,20 @@
     },
     {
       "dir": "antigravity-notifier",
-      "kind": "sidecar-mcp",
-      "needsHostLoader": false
+      "kind": "mcp-app",
+      "needsHostLoader": false,
+      "mcp": {
+        "serverKey": "notifier",
+        "script": "scripts/notifier_mcp.py",
+        "resourceUri": "ui://notifier/app.html",
+        "entrypoints": [
+          {
+            "tool": "open_panel",
+            "type": "global",
+            "title": "远程推送"
+          }
+        ]
+      }
     },
     {
       "dir": "antigravity-usage-dashboard",

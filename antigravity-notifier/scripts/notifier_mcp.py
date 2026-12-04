@@ -178,8 +178,16 @@ TOOLS = [
     {
         "name": "open_panel",
         "title": "远程推送",
-        "description": "返回原生右侧栏任务通知与 Webhook 远程推送 Sidecar 面板入口链接与当前状态。",
+        "description": "在 Antigravity 左侧栏原生打开任务通知与 Webhook 远程推送配置面板（global 入口，零补丁 MCP App）。",
         "inputSchema": {"type": "object", "properties": {}},
+        "_meta": {
+            "ui": {"resourceUri": NOTIFIER_APP_URI},
+            "com.google.antigravity/ui": {
+                "entrypoints": [
+                    {"type": "global", "title": "远程推送"},
+                ]
+            },
+        },
     },
     {
         "name": "app_get_state",
@@ -295,8 +303,7 @@ def handle_rpc_request(msg):
             payload = handler(arguments)
             cfg = payload.get("config", {})
             text_out = (
-                f"远程推送当前状态：渠道 `{cfg.get('provider', 'feishu')}`，{'已启用' if cfg.get('enabled') else '未启用'}。\n"
-                f"点击打开右侧栏原生面板：[远程推送](sidecar://antigravity-notifier/notifier_panel/)"
+                f"已打开远程推送设置（渠道: {cfg.get('provider', 'feishu')}，状态: {'已启用' if cfg.get('enabled') else '未启用'}）。"
                 if name == "open_panel"
                 else json.dumps(payload, ensure_ascii=False, indent=2)
             )
