@@ -1,7 +1,10 @@
 import os
+from pathlib import Path
+import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import snippets_mcp  # noqa: E402
@@ -19,6 +22,10 @@ class TestSnippetsMcpApp(unittest.TestCase):
         snippets_mcp.DEFAULT_STORE_PATH = self.old_store
         snippets_mcp.FALLBACK_STORE_PATH = self.old_fallback
         self.tmp.cleanup()
+
+    def test_panel_preserves_unsaved_drafts(self):
+        script = Path(__file__).with_name("test_snippets_panel.cjs")
+        subprocess.run(["node", str(script)], check=True)
 
     def test_sidecar_manifest_and_assets(self):
         import json
@@ -38,6 +45,28 @@ class TestSnippetsMcpApp(unittest.TestCase):
         self.assertTrue(any(v.get("entrypoint") == "SIDECAR_UI_ENTRYPOINT_AUX_PANE" for v in views))
         self.assertTrue(os.path.isfile(os.path.join(sc_dir, "main.mjs")))
         self.assertTrue(os.path.isfile(os.path.join(sc_dir, "app.js")))
+
+    def test_corrupt_store_blocks_load_save_and_delete(self):
+        path = Path(snippets_mcp.DEFAULT_STORE_PATH)
+        fallback = path.with_name("fallback.json")
+        fallback.write_text('{"snippets": []}', encoding="utf-8")
+        with patch.dict(os.environ, {"PLUGIN_DATA": self.tmp.name}), patch.object(
+            snippets_mcp, "FALLBACK_STORE_PATH", str(fallback)
+        ):
+            for original in (b'{"snippets":[', b'{"snippets":{}}'):
+                path.write_bytes(original)
+                with self.subTest(original=original, action="load"):
+                    with self.assertRaisesRegex(ValueError, r"snippets\.json"):
+                        snippets_mcp.load_store()
+                for action, args in (("app_save", {"title": "new", "content": "text"}), ("app_delete", {"id": "old"})):
+                    with self.subTest(original=original, action=action):
+                        resp = snippets_mcp.handle_rpc_request({
+                            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                            "params": {"name": action, "arguments": args},
+                        })
+                        self.assertEqual(path.read_bytes(), original)
+                        self.assertTrue(resp["result"]["isError"])
+                        self.assertIn("snippets.json", resp["result"]["content"][0]["text"])
 
     def test_save_and_delete(self):
         saved = snippets_mcp.handle_rpc_request(

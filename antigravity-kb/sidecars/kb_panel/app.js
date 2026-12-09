@@ -2,7 +2,6 @@
 // Native Sidecar App Shim (replaces @modelcontextprotocol/ext-apps + zod)
 function applyDocumentTheme() {}
 function applyHostStyleVariables() {}
-const TOGGLE_PANE_SCHEMA = {};
 const app = {
   ontoolinput: null,
   ontoolresult: null,
@@ -11,7 +10,7 @@ const app = {
   getHostCapabilities() {
     return {
       message: Boolean(window.sidecar && window.sidecar.agent && typeof window.sidecar.agent.sendMessage === 'function'),
-      updateModelContext: true,
+      updateModelContext: Boolean(navigator.clipboard?.writeText),
     };
   },
   getHostContext() { return {}; },
@@ -43,10 +42,7 @@ const app = {
       await navigator.clipboard.writeText(txt);
       return true;
     }
-    throw new Error('已不支持直接附加，请手动复制');
-  },
-  async request() {
-    return { isError: true };
+    throw new Error('当前环境无法写入剪贴板');
   },
 };
 
@@ -69,6 +65,7 @@ const state = {
   saveHint: '',
   creating: false,
   confirmDelete: false,
+  deleting: false,
   addingVault: false,
   hostCaps: {},
   toast: '',
@@ -277,8 +274,7 @@ function renderPaneOnly() {
       </div>
       <span class="kb-save-hint" id="kb-save-hint">${escapeHtml(state.saveHint)}</span>
       <div class="kb-spacer"></div>
-      ${canAttach ? '<button type="button" class="kb-btn sm" id="kb-attach-btn" title="附加到下一条对话">附加到对话</button>' : ''}
-      ${note.file_uri ? '<button type="button" class="kb-btn sm" id="kb-open-file-btn" title="在编辑器标签页中打开">打开文件</button>' : ''}
+      ${canAttach ? '<button type="button" class="kb-btn sm" id="kb-attach-btn" title="将笔记引用复制到剪贴板">复制引用</button>' : ''}
       ${
         state.confirmDelete
           ? '<button type="button" class="kb-btn sm danger" id="kb-confirm-del-btn">确认删除</button><button type="button" class="kb-btn sm" id="kb-cancel-del-btn">取消</button>'
@@ -391,6 +387,7 @@ function mountShellOnce() {
   const searchInput = document.getElementById('kb-search-input');
   searchInput.addEventListener('input', () => {
     state.query = searchInput.value;
+    ++state.listReqSeq;
     if (searchTimer) clearTimeout(searchTimer);
     searchTimer = setTimeout(() => refreshList(), 180);
   });
@@ -491,11 +488,7 @@ function mountShellOnce() {
       return;
     }
     if (target.id === 'kb-attach-btn') {
-      attachNoteToContext();
-      return;
-    }
-    if (target.id === 'kb-open-file-btn') {
-      openFileInNativeTab();
+      copyNoteReference();
       return;
     }
     if (target.id === 'kb-del-btn') {
@@ -564,7 +557,18 @@ async function refreshList() {
   }
 }
 
+async function updateListAfterMutation(data, vault) {
+  if (vault !== state.activeVaultId) return;
+  if (state.query || state.activeTag) {
+    await refreshList();
+    return;
+  }
+  ++state.listReqSeq;
+  applyListPayload(data);
+}
+
 function saveCurrentNote() {
+  if (state.deleting) return state.saveChain;
   if (!state.activeNote || !state.activeNoteVaultId) return Promise.resolve(true);
   if (state.saveTimer) {
     clearTimeout(state.saveTimer);
@@ -598,13 +602,7 @@ function saveCurrentNote() {
         state.saveHint = '未保存';
         updateSaveHint();
       }
-      if (boundVault === state.activeVaultId) {
-        if (Array.isArray(data.notes)) state.notes = data.notes;
-        if (Array.isArray(data.tags)) state.tags = data.tags;
-        if (typeof data.totalCount === 'number') state.totalCount = data.totalCount;
-        renderTagsOnly();
-        renderListOnly();
-      }
+      await updateListAfterMutation(data, boundVault);
       return true;
     } catch (err) {
       state.saveHint = '保存失败';
@@ -617,6 +615,7 @@ function saveCurrentNote() {
 }
 
 async function flushDirtyBeforeNavigation() {
+  if (state.deleting) return state.saveChain;
   if (!state.dirty) return true;
   return await saveCurrentNote();
 }
@@ -680,12 +679,8 @@ async function createNote(titleInput) {
     state.draftRev += 1;
     state.dirty = false;
     state.mode = 'edit';
-    if (Array.isArray(data.notes)) state.notes = data.notes;
-    if (Array.isArray(data.tags)) state.tags = data.tags;
-    if (typeof data.totalCount === 'number') state.totalCount = data.totalCount;
     renderInlineFormsOnly();
-    renderTagsOnly();
-    renderListOnly();
+    await updateListAfterMutation(data, targetVault);
     renderPaneOnly();
     showToast(`已创建 ${relPath}`);
   } catch (err) {
@@ -693,35 +688,38 @@ async function createNote(titleInput) {
   }
 }
 
-async function deleteActiveNote() {
-  if (!state.activeNote || !state.activeNoteVaultId) return;
+function deleteActiveNote() {
+  if (state.deleting || !state.activeNote || !state.activeNoteVaultId) return state.saveChain;
+  clearTimeout(state.saveTimer);
+  state.saveTimer = null;
   const targetVault = state.activeNoteVaultId;
   const targetRel = state.activeNote.rel_path;
-  try {
-    const data = await callTool('kb_app_delete_note', {
-      rel_path: targetRel,
-      vault: targetVault,
-    });
-    state.confirmDelete = false;
-    state.activeNote = null;
-    state.activeNoteVaultId = '';
-    state.draft = '';
-    state.dirty = false;
-    if (targetVault === state.activeVaultId) {
-      if (Array.isArray(data.notes)) state.notes = data.notes;
-      if (Array.isArray(data.tags)) state.tags = data.tags;
-      if (typeof data.totalCount === 'number') state.totalCount = data.totalCount;
+  state.deleting = true;
+  state.saveChain = state.saveChain.then(async () => {
+    try {
+      const data = await callTool('kb_app_delete_note', { rel_path: targetRel, vault: targetVault });
+      if (state.activeNoteVaultId === targetVault && state.activeNote?.rel_path === targetRel) {
+        state.confirmDelete = false;
+        state.activeNote = null;
+        state.activeNoteVaultId = '';
+        state.draft = '';
+        state.dirty = false;
+        renderPaneOnly();
+      }
+      await updateListAfterMutation(data, targetVault);
+      showToast('笔记已移入回收站');
+      return true;
+    } catch (err) {
+      showToast(err.message);
+      return false;
+    } finally {
+      state.deleting = false;
     }
-    renderTagsOnly();
-    renderListOnly();
-    renderPaneOnly();
-    showToast('已删除笔记');
-  } catch (err) {
-    showToast(err.message);
-  }
+  });
+  return state.saveChain;
 }
 
-async function attachNoteToContext() {
+async function copyNoteReference() {
   if (!state.activeNote) return;
   try {
     await app.updateModelContext({
@@ -732,28 +730,9 @@ async function attachNoteToContext() {
         },
       ],
     });
-    showToast('已附加到下一条对话上下文');
+    showToast('笔记引用已复制到剪贴板');
   } catch (err) {
-    showToast(`附加失败: ${err.message}`);
-  }
-}
-
-async function openFileInNativeTab() {
-  const uri = state.activeNote?.file_uri;
-  if (!uri) return;
-  try {
-    const res = await app.request(
-      {
-        method: 'com.google.antigravity/toggle-aux-pane',
-        params: { tabType: 'fileView', uri },
-      },
-      TOGGLE_PANE_SCHEMA
-    );
-    if (res?.isError) {
-      showToast('当前视图不支持打开原生文件标签页');
-    }
-  } catch (err) {
-    showToast(`打开文件失败: ${err.message}`);
+    showToast(`复制失败: ${err.message}`);
   }
 }
 

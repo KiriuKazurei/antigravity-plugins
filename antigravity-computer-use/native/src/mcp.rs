@@ -129,6 +129,24 @@ fn err_text(msg: String) -> Value {
     })
 }
 
+fn get_i32_arg(args: &Value, key: &str) -> Option<i32> {
+    let value = args.get(key)?.as_f64()?.round();
+    (value.is_finite() && (i32::MIN as f64..=i32::MAX as f64).contains(&value))
+        .then_some(value as i32)
+}
+
+fn get_u32_arg(args: &Value, key: &str) -> Option<u32> {
+    let value = args.get(key)?.as_f64()?.round();
+    (value.is_finite() && (0.0..=u32::MAX as f64).contains(&value)).then_some(value as u32)
+}
+
+fn required_point(args: &Value, x: &str, y: &str) -> Result<(i32, i32), String> {
+    let coord = |key| {
+        get_i32_arg(args, key).ok_or_else(|| format!("Missing or invalid coordinate '{}'", key))
+    };
+    Ok((coord(x)?, coord(y)?))
+}
+
 fn get_hwnd(args: &Value) -> Result<isize, String> {
     if let Some(n) = args.get("hwnd").and_then(|v| v.as_i64()) {
         return Ok(n as isize);
@@ -179,10 +197,7 @@ fn dispatch_tool(
                 Ok(h) => h,
                 Err(e) => return err_text(e),
             };
-            let max_width = args
-                .get("max_width")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(1280) as u32;
+            let max_width = get_u32_arg(args, "max_width").unwrap_or(1280);
             let format = args
                 .get("format")
                 .and_then(|v| v.as_str())
@@ -190,7 +205,8 @@ fn dispatch_tool(
             let quality = args
                 .get("quality")
                 .and_then(|v| v.as_u64())
-                .unwrap_or(82) as u8;
+                .unwrap_or(82)
+                .clamp(30, 98) as u8;
             let save_path = args.get("save_path").and_then(|v| v.as_str());
 
             match capture::capture_window(hwnd, max_width, format, quality, save_path) {
@@ -254,13 +270,9 @@ fn dispatch_tool(
                 Ok(h) => h,
                 Err(e) => return err_text(e),
             };
-            let x = match args.get("x").and_then(|v| v.as_i64()) {
-                Some(v) => v as i32,
-                None => return err_text("Missing integer parameter 'x'".into()),
-            };
-            let y = match args.get("y").and_then(|v| v.as_i64()) {
-                Some(v) => v as i32,
-                None => return err_text("Missing integer parameter 'y'".into()),
+            let (x, y) = match required_point(args, "x", "y") {
+                Ok(point) => point,
+                Err(e) => return err_text(e),
             };
             let button = args
                 .get("button")
@@ -280,8 +292,10 @@ fn dispatch_tool(
                 Ok(h) => h,
                 Err(e) => return err_text(e),
             };
-            let x = args.get("x").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
-            let y = args.get("y").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+            let (x, y) = match required_point(args, "x", "y") {
+                Ok(point) => point,
+                Err(e) => return err_text(e),
+            };
             match input::background_move(hwnd, x, y, cursor) {
                 Ok(res) => ok_text(json!(res)),
                 Err(e) => err_text(e),
@@ -292,11 +306,15 @@ fn dispatch_tool(
                 Ok(h) => h,
                 Err(e) => return err_text(e),
             };
-            let x1 = args.get("x1").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
-            let y1 = args.get("y1").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
-            let x2 = args.get("x2").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
-            let y2 = args.get("y2").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
-            let steps = args.get("steps").and_then(|v| v.as_u64()).unwrap_or(10) as u32;
+            let (x1, y1) = match required_point(args, "x1", "y1") {
+                Ok(point) => point,
+                Err(e) => return err_text(e),
+            };
+            let (x2, y2) = match required_point(args, "x2", "y2") {
+                Ok(point) => point,
+                Err(e) => return err_text(e),
+            };
+            let steps = get_u32_arg(args, "steps").unwrap_or(10);
             match input::background_drag(hwnd, x1, y1, x2, y2, steps, cursor) {
                 Ok(res) => ok_text(json!(res)),
                 Err(e) => err_text(e),
@@ -307,13 +325,12 @@ fn dispatch_tool(
                 Ok(h) => h,
                 Err(e) => return err_text(e),
             };
-            let x = args.get("x").and_then(|v| v.as_i64()).unwrap_or(100) as i32;
-            let y = args.get("y").and_then(|v| v.as_i64()).unwrap_or(100) as i32;
-            let delta_y = args
-                .get("delta_y")
-                .and_then(|v| v.as_i64())
-                .unwrap_or(-120) as i32;
-            let delta_x = args.get("delta_x").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+            let (x, y) = match required_point(args, "x", "y") {
+                Ok(point) => point,
+                Err(e) => return err_text(e),
+            };
+            let delta_y = get_i32_arg(args, "delta_y").unwrap_or(-120);
+            let delta_x = get_i32_arg(args, "delta_x").unwrap_or(0);
             match input::background_scroll(hwnd, x, y, delta_y, delta_x, cursor) {
                 Ok(res) => ok_text(json!(res)),
                 Err(e) => err_text(e),
@@ -328,8 +345,8 @@ fn dispatch_tool(
                 Some(t) => t,
                 None => return err_text("Missing string parameter 'text'".into()),
             };
-            let x = args.get("x").and_then(|v| v.as_i64()).map(|v| v as i32);
-            let y = args.get("y").and_then(|v| v.as_i64()).map(|v| v as i32);
+            let x = get_i32_arg(args, "x");
+            let y = get_i32_arg(args, "y");
             match input::background_type_text(hwnd, text, x, y, cursor) {
                 Ok(res) => ok_text(json!(res)),
                 Err(e) => err_text(e),
@@ -344,8 +361,8 @@ fn dispatch_tool(
                 Some(k) => k,
                 None => return err_text("Missing string parameter 'key'".into()),
             };
-            let x = args.get("x").and_then(|v| v.as_i64()).map(|v| v as i32);
-            let y = args.get("y").and_then(|v| v.as_i64()).map(|v| v as i32);
+            let x = get_i32_arg(args, "x");
+            let y = get_i32_arg(args, "y");
             match input::background_key_press(hwnd, key, x, y) {
                 Ok(res) => ok_text(json!(res)),
                 Err(e) => err_text(e),
@@ -366,7 +383,7 @@ fn dispatch_tool(
             let max_actions = args
                 .get("max_actions")
                 .and_then(|v| v.as_u64())
-                .map(|v| v as u32);
+                .map(|v| v.clamp(5, 200) as u32);
             match full_control.request_permission(reason, ttl_seconds, max_actions) {
                 Ok(status) => ok_text(json!(status)),
                 Err(e) => err_text(e),
@@ -381,10 +398,7 @@ fn dispatch_tool(
                 .get("all_monitors")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
-            let max_width = args
-                .get("max_width")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(1280) as u32;
+            let max_width = get_u32_arg(args, "max_width").unwrap_or(1280);
             let format = args
                 .get("format")
                 .and_then(|v| v.as_str())
@@ -392,7 +406,8 @@ fn dispatch_tool(
             let quality = args
                 .get("quality")
                 .and_then(|v| v.as_u64())
-                .unwrap_or(82) as u8;
+                .unwrap_or(82)
+                .clamp(30, 98) as u8;
             let save_path = args.get("save_path").and_then(|v| v.as_str());
 
             match full_control::capture_screen(
@@ -420,13 +435,9 @@ fn dispatch_tool(
             }
         }
         "cu_screen_click" => {
-            let x = match args.get("x").and_then(|v| v.as_i64()) {
-                Some(v) => v as i32,
-                None => return err_text("Missing integer parameter 'x'".into()),
-            };
-            let y = match args.get("y").and_then(|v| v.as_i64()) {
-                Some(v) => v as i32,
-                None => return err_text("Missing integer parameter 'y'".into()),
+            let (x, y) = match required_point(args, "x", "y") {
+                Ok(point) => point,
+                Err(e) => return err_text(e),
             };
             let button = args
                 .get("button")
@@ -649,4 +660,22 @@ fn tool_definitions() -> Value {
             }
         }
     ])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn numeric_args_round_and_reject_missing_or_out_of_range_values() {
+        let args = json!({"x": -2.5, "steps": 3.7, "zero": 0, "huge": 4294967296_u64});
+        assert_eq!(get_i32_arg(&args, "x"), Some(-3));
+        assert_eq!(get_i32_arg(&args, "zero"), Some(0));
+        assert_eq!(get_i32_arg(&args, "y"), None);
+        assert_eq!(required_point(&args, "zero", "x").unwrap(), (0, -3));
+        assert!(required_point(&args, "x", "y").unwrap_err().contains("'y'"));
+        assert_eq!(get_i32_arg(&args, "huge"), None);
+        assert_eq!(get_u32_arg(&args, "steps"), Some(4));
+        assert_eq!(get_u32_arg(&args, "huge"), None);
+    }
 }

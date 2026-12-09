@@ -88,16 +88,12 @@ function applyPayload(data) {
   if (Array.isArray(data.snippets)) state.snippets = data.snippets;
   if (Array.isArray(data.categories)) state.categories = data.categories;
   if (typeof data.totalCount === 'number') state.totalCount = data.totalCount;
-  if (data.savedId) state.selectedId = data.savedId;
-  if (!state.selectedId && state.snippets.length) {
-    selectSnippet(state.snippets[0].id);
-  } else if (state.selectedId) {
-    const found = state.snippets.find((s) => s.id === state.selectedId);
-    if (found && !state.draft) state.draft = { ...found, tagsStr: (found.tags || []).join(', ') };
-  }
   renderCats();
-  renderList();
-  renderDetail();
+  if (state.draft) {
+    renderList();
+    return;
+  }
+  selectSnippet(data.savedId || state.selectedId || state.snippets[0]?.id || '');
 }
 
 function selectSnippet(id) {
@@ -215,6 +211,20 @@ function mountShellOnce() {
     <div class="sn-toast" id="sn-toast"></div>
   `;
 
+  const detail = document.getElementById('sn-detail');
+  const draftFields = {
+    'sn-f-title': 'title', 'sn-f-alias': 'alias', 'sn-f-cat': 'category',
+    'sn-f-tags': 'tagsStr', 'sn-f-pin': 'pinned', 'sn-f-content': 'content',
+  };
+  function updateDraft(event) {
+    const field = draftFields[event.target.id];
+    if (state.draft && field) {
+      state.draft[field] = field === 'pinned' ? event.target.checked : event.target.value;
+    }
+  }
+  detail.addEventListener('input', updateDraft);
+  detail.addEventListener('change', updateDraft);
+
   let timer = null;
   document.getElementById('sn-search').addEventListener('input', (e) => {
     state.query = e.target.value;
@@ -244,16 +254,12 @@ function mountShellOnce() {
       return;
     }
     if (btn.id === 'sn-save-btn') {
-      const title = document.getElementById('sn-f-title')?.value || '';
-      const alias = document.getElementById('sn-f-alias')?.value || '';
-      const category = document.getElementById('sn-f-cat')?.value || '自定义';
-      const tagsStr = document.getElementById('sn-f-tags')?.value || '';
-      const pinned = Boolean(document.getElementById('sn-f-pin')?.checked);
-      const content = document.getElementById('sn-f-content')?.value || '';
+      const draft = state.draft;
+      const { title, alias, category, tagsStr, pinned, content } = draft;
       const tags = tagsStr.replace(/，/g, ',').split(',').map((t) => t.trim().replace(/^#/, '')).filter(Boolean);
       try {
         const data = await callTool('app_save', {
-          id: state.draft?.id || undefined,
+          id: draft.id || undefined,
           title,
           alias,
           category,
@@ -261,7 +267,17 @@ function mountShellOnce() {
           pinned,
           content,
         });
-        state.draft = null;
+        if (state.draft === draft) {
+          state.selectedId = data.savedId;
+          // Keep edits made while the save was in flight on the same snippet.
+          if (draft.title === title && draft.alias === alias && draft.category === category &&
+              draft.tagsStr === tagsStr && draft.pinned === pinned && draft.content === content) {
+            state.draft = null;
+          } else if (!draft.id) {
+            draft.id = data.savedId;
+            renderDetail();
+          }
+        }
         applyPayload(data);
         showToast('模板已保存');
       } catch (err) {
@@ -289,10 +305,13 @@ function mountShellOnce() {
     }
     if (btn.id === 'sn-confirm-del') {
       try {
-        const data = await callTool('app_delete', { id: state.draft?.id });
-        state.selectedId = '';
-        state.draft = null;
-        state.confirmDelete = false;
+        const draft = state.draft;
+        const data = await callTool('app_delete', { id: draft.id });
+        if (state.draft === draft) {
+          state.selectedId = '';
+          state.draft = null;
+          state.confirmDelete = false;
+        }
         applyPayload(data);
         showToast('已删除模板');
       } catch (err) {

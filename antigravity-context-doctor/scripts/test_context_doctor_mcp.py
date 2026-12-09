@@ -109,6 +109,22 @@ class TestContextDoctorMcpApp(unittest.TestCase):
             )
             self.assertEqual(saved["result"]["structuredContent"]["prefs"]["warnThresholdPct"], 65)
 
+    def test_local_system_steps_contribute_to_totals_and_shares(self):
+        steps = [
+            {"_transcriptEntry": {"type": "SYSTEM_MESSAGE", "content": "system " * 120}},
+            {"_transcriptEntry": {"type": "USER_INPUT", "content": "hello"}},
+        ]
+        with patch.object(cd_mcp, "call_ls_rpc", side_effect=RuntimeError("offline")), patch.object(
+            cd_mcp, "discover_local_brain_sessions", return_value=[]
+        ), patch.object(cd_mcp, "read_local_transcript_steps", return_value=steps):
+            active = cd_mcp.build_snapshot("local")["active"]
+        hitters = active["heavyHitters"]
+        self.assertGreater(active["categories"]["system_overhead"], 0)
+        self.assertEqual(active["latestContextTokens"], sum(h["estTokens"] for h in hitters))
+        for h in hitters:
+            self.assertLessEqual(h["sharePct"], 100)
+            self.assertEqual(h["sharePct"], round(h["estTokens"] / active["latestContextTokens"] * 100, 1))
+
     def test_offline_reports_unknown_not_ok(self):
         with patch.object(cd_mcp, "call_ls_rpc", side_effect=RuntimeError("offline")), patch.object(
             cd_mcp, "discover_local_brain_sessions", return_value=[]

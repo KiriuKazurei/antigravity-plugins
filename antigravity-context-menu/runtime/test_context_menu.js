@@ -433,4 +433,67 @@ test('executeMenuItemAction: resolves native item id before onDismiss and settle
   assert.strictEqual(extSettled, null);
 });
 
-console.log(`All ${passed} tests passed!`);
+test('openExternalUrl only dispatches HTTP(S) to the browser', () => {
+  const opened = [];
+  global.window = { open: url => opened.push(url) };
+  try {
+    for (const url of ['file:///example', 'mailto:a@example.com', 'custom://example', 'HTTPS://example.org']) {
+      ctxMenu.openExternalUrl(url);
+    }
+    assert.deepStrictEqual(opened, ['HTTPS://example.org']);
+  } finally {
+    delete global.window;
+  }
+});
+
+async function testBrowserMenu() {
+  const vm = require('vm');
+  const listeners = new Map();
+  const layers = new Map();
+  const makeElement = () => ({
+    style: {}, children: [], handlers: {}, setAttribute() {}, remove() {},
+    addEventListener(type, fn) { this.handlers[type] = fn; },
+    appendChild(el) { this.children.push(el); },
+    getBoundingClientRect() { return { top: 1, left: 1, right: 2, height: 1, width: 1 }; },
+    attachShadow() { return { getElementById(id) {
+      if (!layers.has(id)) layers.set(id, makeElement());
+      return layers.get(id);
+    } }; },
+  });
+  const window = {
+    __AGY_SYSTEM_BRIDGE__: { url: 'http://localhost', token: 'test' },
+    addEventListener(type, fn) { listeners.set(type, fn); },
+    removeEventListener(type, fn) { if (listeners.get(type) === fn) listeners.delete(type); },
+  };
+  let saved;
+  const document = { createElement: makeElement, getElementById: () => null, documentElement: makeElement() };
+  vm.runInNewContext(fs.readFileSync(require.resolve('./context-menu.js'), 'utf8'), {
+    window, document, console, navigator: { language: 'en' },
+    fetch: async () => ({ ok: true, json: async () => ({ ok: true, config: null }) }),
+    localStorage: { getItem: () => null, setItem: (_, value) => { saved = JSON.parse(value); } },
+  });
+  await new Promise(resolve => setImmediate(resolve));
+  window.__AGY_CONTEXT_MENU__.setModuleEnabled('test', true);
+  assert.strictEqual(saved.prefs.showPathPreview, false);
+  assert.ok(saved.customActions.some(action => action.id === 'custom-explain-path'));
+
+  const dismissed = window.__AGY_SHOW_UNIFIED_CONTEXT_MENU__([
+    { id: 'more', label: 'More', submenu: [{ id: 'one', label: 'One' }] },
+  ]);
+  const menus = layers.get('menu-layer').children;
+  const main = menus[0];
+  main.children[0].handlers.mouseenter();
+  const scroll = listeners.get('scroll');
+  for (const el of [main, menus[1]]) {
+    scroll({ composedPath: () => [el.children[0], el] });
+    assert.strictEqual(listeners.get('scroll'), scroll, 'scroll inside menu must keep it open');
+  }
+  scroll({ composedPath: () => [document, window] });
+  assert.strictEqual(listeners.has('scroll'), false);
+  assert.strictEqual(await dismissed, null);
+}
+
+testBrowserMenu().then(() => console.log(`All ${passed + 1} tests passed!`)).catch(err => {
+  console.error(err);
+  process.exitCode = 1;
+});

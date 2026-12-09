@@ -66,12 +66,14 @@ function ensureWorker() {
   const child = spawn(pyBin, [CORE_SCRIPT, '--daemon'], {
     cwd: PLUGIN_ROOT,
     env: { ...process.env, PYTHONIOENCODING: 'utf-8' },
+    stdio: ['pipe', 'pipe', 'ignore'],
     windowsHide: true,
   });
   workerState.proc = child;
   workerState.buf = '';
 
   child.stdout.on('data', (chunk) => {
+    if (workerState.proc !== child) return;
     workerState.buf += chunk.toString('utf8');
     let nl = workerState.buf.indexOf('\n');
     while (nl !== -1) {
@@ -94,16 +96,16 @@ function ensureWorker() {
   });
 
   const onDown = (reason) => {
-    if (workerState.proc === child) {
-      workerState.proc = null;
-      workerState.buf = '';
-    }
+    if (workerState.proc !== child) return;
+    workerState.proc = null;
+    workerState.buf = '';
     for (const [, entry] of workerState.pending.entries()) {
       clearTimeout(entry.timer);
       entry.resolve({ ok: false, error: reason || 'Memory worker exited' });
     }
     workerState.pending.clear();
   };
+  child.stdin.on('error', (err) => onDown(String(err?.message || err)));
   child.on('error', (err) => onDown(String(err?.message || err)));
   child.on('close', () => onDown('Memory worker closed'));
   return child;

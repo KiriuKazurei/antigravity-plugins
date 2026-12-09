@@ -1073,6 +1073,7 @@
   // Node.js 单元测试导出
   if (typeof module !== 'undefined' && module.exports) {
     module.exports = {
+      openExternalUrl,
       PLUGIN_VERSION,
       decodeFileUrlToPath,
       stripLocationSuffix,
@@ -1728,7 +1729,7 @@
   }
 
   function openExternalUrl(url) {
-    if (!url) return;
+    if (typeof url !== 'string' || !/^https?:\/\//i.test(url)) return;
     if (window.electronNative && typeof window.electronNative.openExternal === 'function') {
       window.electronNative.openExternal(url).catch(() => window.open(url, '_blank', 'noopener'));
       return;
@@ -3500,7 +3501,7 @@
         actionButtons[focusIdx].click();
       }
     };
-    const onOutsidePointer = (e) => {
+    const onOutsideEvent = (e) => {
       const path = typeof e.composedPath === 'function' ? e.composedPath() : [];
       if (path.includes(menuEl) || (openSubEl && path.includes(openSubEl))) return;
       closeMenu();
@@ -3508,15 +3509,15 @@
     const onBlur = () => closeMenu();
 
     window.addEventListener('keydown', onKeyDown, true);
-    window.addEventListener('pointerdown', onOutsidePointer, true);
-    window.addEventListener('scroll', onBlur, true);
+    window.addEventListener('pointerdown', onOutsideEvent, true);
+    window.addEventListener('scroll', onOutsideEvent, true);
     window.addEventListener('blur', onBlur);
 
     activeMenuCloseFn = (closeOpts) => {
       closeSubmenu();
       window.removeEventListener('keydown', onKeyDown, true);
-      window.removeEventListener('pointerdown', onOutsidePointer, true);
-      window.removeEventListener('scroll', onBlur, true);
+      window.removeEventListener('pointerdown', onOutsideEvent, true);
+      window.removeEventListener('scroll', onOutsideEvent, true);
       window.removeEventListener('blur', onBlur);
       if (!(closeOpts && closeOpts.suppressDismiss) && typeof options.onDismiss === 'function') {
         try {

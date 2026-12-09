@@ -72,7 +72,7 @@ def atomic_write_text(path, text):
 
 def load_config():
     cfg = dict(DEFAULT_CONFIG)
-    for path in (DEFAULT_CONFIG_PATH, get_config_path(), FALLBACK_CONFIG_PATH):
+    for path in (get_config_path(), DEFAULT_CONFIG_PATH, FALLBACK_CONFIG_PATH):
         if path and os.path.isfile(path):
             try:
                 with open(path, "r", encoding="utf-8") as f:
@@ -138,11 +138,35 @@ def _build_state():
         "ok": True,
         "config": load_config(),
         "logs": read_recent_logs(30),
-        "configPath": DEFAULT_CONFIG_PATH,
+        "configPath": get_config_path(),
+    }
+
+
+def _build_public_state():
+    cfg = load_config()
+    return {
+        "ok": True,
+        "redacted": True,
+        "config": {
+            "enabled": bool(cfg.get("enabled", False)),
+            "provider": cfg.get("provider", "feishu"),
+            "hasWebhookUrl": bool(str(cfg.get("webhookUrl") or "").strip()),
+            "hasSecret": bool(str(cfg.get("secret") or "").strip()),
+            "hasTelegramBotToken": bool(str(cfg.get("telegramBotToken") or "").strip()),
+            "notifyOnComplete": bool(cfg.get("notifyOnComplete", True)),
+            "notifyOnError": bool(cfg.get("notifyOnError", True)),
+            "notifyOnMaxLimit": bool(cfg.get("notifyOnMaxLimit", True)),
+            "notifyOnCancel": bool(cfg.get("notifyOnCancel", False)),
+            "titlePrefix": cfg.get("titlePrefix", "Antigravity"),
+        },
     }
 
 
 def tool_open_panel(_args):
+    return _build_public_state()
+
+
+def tool_app_get_state(_args):
     return _build_state()
 
 
@@ -160,6 +184,9 @@ def tool_app_test_push(_args):
         [sys.executable, hook_script, "--test"],
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
+        env={**os.environ, "PYTHONIOENCODING": "utf-8"},
         timeout=12,
         cwd=PLUGIN_DIR,
     )
@@ -214,7 +241,7 @@ TOOLS = [
 
 TOOL_HANDLERS = {
     "open_panel": tool_open_panel,
-    "app_get_state": tool_open_panel,
+    "app_get_state": tool_app_get_state,
     "app_save_config": tool_app_save_config,
     "app_test_push": tool_app_test_push,
 }

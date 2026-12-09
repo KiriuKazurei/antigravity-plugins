@@ -106,15 +106,21 @@ def atomic_write_text(path, text):
 
 
 def load_store():
-    for path in (get_store_path(), DEFAULT_STORE_PATH, FALLBACK_STORE_PATH):
-        if path and os.path.isfile(path):
-            try:
-                with open(path, "r", encoding="utf-8") as f:
-                    data = json.load(f)
-                if isinstance(data, dict) and isinstance(data.get("snippets"), list):
-                    return data
-            except Exception:
-                continue
+    plugin_data = os.environ.get("PLUGIN_DATA")
+    paths = [DEFAULT_STORE_PATH, FALLBACK_STORE_PATH]
+    if plugin_data:
+        paths.insert(0, os.path.join(plugin_data, "snippets.json"))
+    for path in dict.fromkeys(paths):
+        try:
+            with open(path, encoding="utf-8") as f:
+                data = json.load(f)
+        except FileNotFoundError:
+            continue
+        except (UnicodeError, json.JSONDecodeError) as exc:
+            raise ValueError(f"无法解析模板库 {path}: {exc}") from exc
+        if not isinstance(data, dict) or not isinstance(data.get("snippets"), list):
+            raise ValueError(f"模板库 {path} 缺少有效的 snippets 列表")
+        return data
     return {"version": 1, "snippets": [dict(s) for s in DEFAULT_SNIPPETS], "prefs": {"showFloatingBtn": False}}
 
 

@@ -260,6 +260,13 @@ pub fn background_scroll(
     }
 }
 
+fn normalize_input_text(text: &str) -> Result<String, String> {
+    if text.chars().nth(10_000).is_some() {
+        return Err("Text must contain at most 10000 characters".into());
+    }
+    Ok(text.replace("\r\n", "\n").replace('\r', "\n"))
+}
+
 pub fn background_type_text(
     hwnd_val: isize,
     text: &str,
@@ -267,6 +274,7 @@ pub fn background_type_text(
     y: Option<i32>,
     cursor: &VirtualCursor,
 ) -> Result<InputResult, String> {
+    let text = normalize_input_text(text)?;
     let top_hwnd = hwnd_from_isize(hwnd_val)?;
     unsafe {
         let (target, sx, sy) = if let (Some(px), Some(py)) = (x, y) {
@@ -375,5 +383,17 @@ pub fn background_key_press(
             screen_y: sy,
             detail: format!("Posted key '{}' (VK=0x{:X}) to background window", key, vk),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::normalize_input_text;
+
+    #[test]
+    fn newlines_generate_one_enter_and_input_has_a_character_limit() {
+        assert_eq!(normalize_input_text("a\r\nb\rc\nd").unwrap(), "a\nb\nc\nd");
+        assert!(normalize_input_text(&"字".repeat(10000)).is_ok());
+        assert!(normalize_input_text(&"字".repeat(10001)).is_err());
     }
 }

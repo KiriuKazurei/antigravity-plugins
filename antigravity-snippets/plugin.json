@@ -1,7 +1,7 @@
 {
   "name": "antigravity-snippets",
   "displayName": "Antigravity Prompt 模板库 (Snippets)",
-  "version": "2.0.0",
+  "version": "2.0.1",
   "description": "面向 Antigravity 的零补丁原生 Sidecar Prompt 模板库：支持检索、分类筛选、置顶管理、变量替换与一键发送到对话。",
   "author": "Antigravity Community",
   "suggestedPrompts": [

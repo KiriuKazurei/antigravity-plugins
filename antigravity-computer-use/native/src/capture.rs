@@ -49,6 +49,19 @@ pub struct CaptureResult {
     pub saved_path: Option<String>,
 }
 
+pub(crate) fn validate_screenshot_save_path(path: &str) -> Result<(), String> {
+    use std::path::{Component, Path};
+    let path = Path::new(path);
+    if !path.is_absolute() || path.components().any(|part| part == Component::ParentDir) {
+        return Err("Screenshot path must be absolute and must not contain '..'".into());
+    }
+    let extension = path.extension().and_then(|ext| ext.to_str()).unwrap_or("");
+    if !["png", "jpg", "jpeg"].iter().any(|ext| extension.eq_ignore_ascii_case(ext)) {
+        return Err("Screenshot path must end in .png, .jpg or .jpeg".into());
+    }
+    Ok(())
+}
+
 pub fn capture_window(
     hwnd_val: isize,
     max_width: u32,
@@ -56,6 +69,9 @@ pub fn capture_window(
     quality: u8,
     save_path: Option<&str>,
 ) -> Result<CaptureResult, String> {
+    if let Some(path) = save_path {
+        validate_screenshot_save_path(path)?;
+    }
     let start = Instant::now();
     let hwnd = hwnd_from_isize(hwnd_val)?;
 
@@ -355,8 +371,11 @@ fn capture_print_window(hwnd: HWND) -> Result<RgbaImage, String> {
 
         let old_bmp = SelectObject(mem_dc, hbitmap);
         let ok = PrintWindow(hwnd, mem_dc, PRINT_WINDOW_FLAGS(PW_RENDERFULLCONTENT));
-        if !ok.as_bool() {
-            let _ = PrintWindow(hwnd, mem_dc, PRINT_WINDOW_FLAGS(0));
+        if !ok.as_bool() && !PrintWindow(hwnd, mem_dc, PRINT_WINDOW_FLAGS(0)).as_bool() {
+            SelectObject(mem_dc, old_bmp);
+            let _ = DeleteObject(hbitmap);
+            let _ = DeleteDC(mem_dc);
+            return Err("PrintWindow failed with both render flags".into());
         }
 
         // Crop from GetWindowRect buffer to DWMWA_EXTENDED_FRAME_BOUNDS so coordinates match WGC & get_window_rect
@@ -398,5 +417,20 @@ fn capture_print_window(hwnd: HWND) -> Result<RgbaImage, String> {
 
         RgbaImage::from_raw(out_w as u32, out_h as u32, rgba)
             .ok_or_else(|| "Failed to build RgbaImage from PrintWindow buffer".to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::validate_screenshot_save_path;
+
+    #[test]
+    fn screenshot_paths_require_absolute_image_files_without_parent_components() {
+        for path in [r"C:\shots\capture.PNG", r"C:\shot.jpg", r"C:\shot.jpeg"] {
+            assert!(validate_screenshot_save_path(path).is_ok(), "{path}");
+        }
+        for path in ["shot.png", r"C:\shots\..\shot.png", r"C:\shot.gif", r"C:\shot"] {
+            assert!(validate_screenshot_save_path(path).is_err(), "{path}");
+        }
     }
 }

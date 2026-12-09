@@ -1582,7 +1582,11 @@
     return list;
   }
 
-  function syncPersistenceFromSources() {
+  function syncPersistenceFromSources(
+    activeCid = state.rawSources.activeCascadeId || '',
+    activeMeta = state.rawSources.activeGeneratorMetadata,
+    otherLists = state.rawSources.otherGeneratorMetadatas
+  ) {
     const userStatusRoot = state.rawSources.userStatus;
     const userStatus = (userStatusRoot && userStatusRoot.userStatus) || userStatusRoot || null;
     const clientConfigs =
@@ -1597,16 +1601,14 @@
       if (cfg.label && me) enumToLabel.set(String(me), String(cfg.label));
     }
 
-    const activeCid = state.rawSources.activeCascadeId || '';
-    const activeMeta = state.rawSources.activeGeneratorMetadata;
     const activeList = (activeMeta && (activeMeta.generatorMetadata || activeMeta.generator_metadata)) || [];
     if (activeCid && Array.isArray(activeList) && activeList.length > 0) {
       const m = computeGeneratorMetrics(activeList, activeCid, enumToLabel);
       recordEventsToHistory(m.turnEvents, activeCid, m);
     }
 
-    if (Array.isArray(state.rawSources.otherGeneratorMetadatas)) {
-      for (const item of state.rawSources.otherGeneratorMetadatas) {
+    if (Array.isArray(otherLists)) {
+      for (const item of otherLists) {
         const cid = item && item.cascadeId;
         const list = item && item.list;
         if (cid && Array.isArray(list) && list.length > 0) {
@@ -1629,7 +1631,12 @@
     } catch (_) {}
 
     const activeCid = pickActiveCascadeId();
+    if (state.rawSources.activeCascadeId !== activeCid) {
+      state.rawSources.activeGeneratorMetadata = null;
+    }
     state.rawSources.activeCascadeId = activeCid;
+    const isCurrentSession = () =>
+      activeCid === state.activeCascadeId && activeCid === state.rawSources.activeCascadeId;
 
     const summaries =
       (state.rawSources.trajectories && state.rawSources.trajectories.trajectorySummaries) || {};
@@ -1641,10 +1648,13 @@
         const stamp = info ? `${info.stepCount || 0}:${info.lastModifiedTime || ''}` : '';
         const list = await fetchGeneratorMetadataCached(activeCid, stamp, true);
         activeMetaSnapshot = { generatorMetadata: list };
-        state.rawSources.activeGeneratorMetadata = activeMetaSnapshot;
+        if (isCurrentSession()) {
+          state.rawSources.activeGeneratorMetadata = activeMetaSnapshot;
+        }
       } catch (_) {}
     }
 
+    const otherLists = [];
     if (includeHistory && summaries && typeof summaries === 'object') {
       const sorted = Object.entries(summaries)
         .filter(([cid]) => cid !== activeCid)
@@ -1655,7 +1665,6 @@
         })
         .slice(0, MAX_TRAJECTORIES_FOR_TOKENS);
 
-      const otherLists = [];
       const batchSize = 4;
       suppressTapGenMetaCount++;
       try {
@@ -1676,7 +1685,7 @@
         }
         state.rawSources.otherGeneratorMetadatas = otherLists;
       } finally {
-        if (activeCid && activeMetaSnapshot) {
+        if (activeCid && activeMetaSnapshot && isCurrentSession()) {
           state.rawSources.activeGeneratorMetadata = activeMetaSnapshot;
         }
         Promise.resolve()
@@ -1687,7 +1696,7 @@
       }
     }
 
-    syncPersistenceFromSources();
+    syncPersistenceFromSources(activeCid, activeMetaSnapshot, otherLists);
   }
 
   let sessionRefreshInFlight = false;
@@ -3232,11 +3241,21 @@
 
   // ==================== 调度与生命周期 ====================
 
-  let layoutRaf = null;
+  const LAYOUT_INTERVAL_MS = 180;
+  let layoutPending = false;
+  let lastLayoutAt = -Infinity;
   function scheduleLayoutCheck() {
-    if (layoutRaf !== null) return;
-    layoutRaf = window.requestAnimationFrame(() => {
-      layoutRaf = null;
+    if (layoutPending) return;
+    layoutPending = true;
+    const delay = lastLayoutAt + LAYOUT_INTERVAL_MS - Date.now();
+    if (delay > 0) setTimeout(requestLayoutFrame, delay);
+    else requestLayoutFrame();
+  }
+
+  function requestLayoutFrame() {
+    window.requestAnimationFrame(() => {
+      layoutPending = false;
+      lastLayoutAt = Date.now();
       const nextGeom = locateSidebarGeometry(document, window);
       const changed =
         nextGeom.visible !== lastGeometry.visible ||
@@ -3295,7 +3314,10 @@
     scheduleLayoutCheck();
 
     if (typeof MutationObserver === 'function' && document.body) {
-      const obs = new MutationObserver(() => scheduleLayoutCheck());
+      const obs = new MutationObserver(records => {
+        const host = document.getElementById(HOST_ID);
+        if (records.some(record => !host || !host.contains(record.target))) scheduleLayoutCheck();
+      });
       obs.observe(document.body, {
         childList: true,
         subtree: true,

@@ -242,6 +242,18 @@ unsafe fn element_supports_action(el: &IUIAutomationElement, action: &str) -> bo
     }
 }
 
+fn action_queries<'a>(
+    name: Option<&'a str>,
+    automation_id: Option<&'a str>,
+) -> Result<(Option<&'a str>, Option<&'a str>), String> {
+    let name = name.map(str::trim).filter(|s| !s.is_empty());
+    let automation_id = automation_id.map(str::trim).filter(|s| !s.is_empty());
+    if name.is_none() && automation_id.is_none() {
+        return Err("Either 'name' or 'automation_id' must be provided".into());
+    }
+    Ok((name, automation_id))
+}
+
 pub fn perform_ui_action(
     hwnd_val: isize,
     action: &str,
@@ -250,10 +262,8 @@ pub fn perform_ui_action(
     value: Option<&str>,
     cursor: &VirtualCursor,
 ) -> Result<UiActionResult, String> {
+    let (name_query, automation_id_query) = action_queries(name_query, automation_id_query)?;
     let hwnd = hwnd_from_isize(hwnd_val)?;
-    if name_query.is_none() && automation_id_query.is_none() {
-        return Err("Either 'name' or 'automation_id' must be provided".into());
-    }
 
     unsafe {
         let uia = create_no_focus_uia()?;
@@ -271,7 +281,9 @@ pub fn perform_ui_action(
         let mut matched: Option<(IUIAutomationElement, String, String)> = None;
         let mut fallback_matched: Option<(IUIAutomationElement, String, String)> = None;
 
-        while let Some((el, depth)) = stack.pop() {
+        const MAX_VISITED: usize = 2000;
+        for _ in 0..MAX_VISITED {
+            let Some((el, depth)) = stack.pop() else { break };
             let name = el
                 .CurrentName()
                 .map(|b| b.to_string())
@@ -299,19 +311,15 @@ pub fn perform_ui_action(
                 }
             }
 
-            if depth < 10 {
-                let mut children = Vec::new();
-                if let Ok(mut child) = walker.GetFirstChildElement(&el) {
-                    loop {
-                        children.push(child.clone());
-                        match walker.GetNextSiblingElement(&child) {
-                            Ok(next) => child = next,
-                            Err(_) => break,
-                        }
-                    }
+            // Defer siblings so a wide level cannot exhaust the budget before its first subtree.
+            if depth > 0 {
+                if let Ok(next) = walker.GetNextSiblingElement(&el) {
+                    stack.push((next, depth));
                 }
-                for ch in children.into_iter().rev() {
-                    stack.push((ch, depth + 1));
+            }
+            if depth < 10 {
+                if let Ok(child) = walker.GetFirstChildElement(&el) {
+                    stack.push((child, depth + 1));
                 }
             }
         }
@@ -399,5 +407,17 @@ pub fn perform_ui_action(
             matched_automation_id: matched_auto_id,
             detail,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::action_queries;
+
+    #[test]
+    fn requires_a_nonblank_selector() {
+        assert!(action_queries(Some("  "), Some("\t")).is_err());
+        assert_eq!(action_queries(Some("  "), Some(" go ")).unwrap(), (None, Some("go")));
+        assert_eq!(action_queries(Some(" Send "), None).unwrap(), (Some("Send"), None));
     }
 }

@@ -12,6 +12,7 @@ import html
 import json
 import os
 import platform
+import re
 import subprocess
 import sys
 import time
@@ -39,26 +40,41 @@ def write_notify_log(message):
 
 
 def load_config():
+    plugin_data = os.environ.get("PLUGIN_DATA")
+    paths = [os.path.join(plugin_data, "notifier-config.json")] if plugin_data else []
+    for path in [*paths, CONFIG_PATH]:
+        try:
+            with open(path, encoding="utf-8") as f:
+                data = json.load(f)
+            if isinstance(data, dict):
+                return data
+        except FileNotFoundError:
+            continue
+        except (OSError, ValueError) as exc:
+            write_notify_log(f"Failed to read notifier-config.json: {exc}")
+    return None
+
+
+def _read_json_object(path):
     try:
-        if not os.path.exists(CONFIG_PATH):
-            return None
-        with open(CONFIG_PATH, "r", encoding="utf-8") as f:
+        with open(path, encoding="utf-8") as f:
             data = json.load(f)
-        return data if isinstance(data, dict) else None
-    except Exception as exc:
-        write_notify_log(f"Failed to read notifier-config.json: {exc}")
-        return None
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
 
 
 def is_plugin_enabled():
-    try:
-        if SCRIPT_DIR not in sys.path:
-            sys.path.insert(0, SCRIPT_DIR)
-        import plugin_host  # noqa: E402
-
-        return plugin_host.is_plugin_enabled()
-    except Exception:
-        return True
+    manifest = _read_json_object(os.path.join(PLUGIN_DIR, "plugin.json"))
+    config = _read_json_object(os.path.expanduser("~/.gemini/config/config.json"))
+    plugins = config.get("plugins")
+    if isinstance(plugins, dict):
+        dir_name = os.path.basename(PLUGIN_DIR)
+        name = str(manifest.get("name") or dir_name).strip()
+        entry = plugins.get(name) or plugins.get(dir_name)
+        if isinstance(entry, dict) and isinstance(entry.get("enabled"), bool):
+            return entry["enabled"]
+    return manifest.get("disabled") is not True
 
 
 def classify_stop_event(payload, cfg):
@@ -217,6 +233,21 @@ def build_webhook_request(cfg, event_info):
     return url, headers, body
 
 
+_REDACT_PATTERNS = (
+    (re.compile(r"bot[0-9]+:[A-Za-z0-9_-]+"), "bot<REDACTED>"),
+    (re.compile(r"(\bhook/)[^/\s?&]+", re.IGNORECASE), r"\1<REDACTED>"),
+    (re.compile(r"(/webhooks/\d+/)[^/\s?&]+", re.IGNORECASE), r"\1<REDACTED>"),
+    (re.compile(r"([?&](?:key|token|access_token|secret)=)[^&\s]+", re.IGNORECASE), r"\1<REDACTED>"),
+)
+
+
+def sanitize_error_text(text):
+    out = str(text or "")
+    for pat, repl in _REDACT_PATTERNS:
+        out = pat.sub(repl, out)
+    return out
+
+
 def deliver_webhook(cfg, event_info):
     url, headers, body = build_webhook_request(cfg, event_info)
     if not url:
@@ -229,22 +260,36 @@ def deliver_webhook(cfg, event_info):
     try:
         with urllib.request.urlopen(req, timeout=6) as resp:
             status = getattr(resp, "status", 200)
-            resp_text = resp.read().decode("utf-8", errors="ignore")[:200]
+            resp_text = resp.read().decode("utf-8", errors="replace")
+            provider = str(cfg.get("provider") or "").strip().lower()
+            if status == 200 and provider in ("feishu", "wecom"):
+                response = json.loads(resp_text)
+                fields = (("errcode", "errmsg"),) if provider == "wecom" else (
+                    ("code", "msg"), ("StatusCode", "StatusMessage"),
+                )
+                for field, message_field in fields:
+                    code = response.get(field)
+                    if code is not None and code not in (0, "0"):
+                        detail = sanitize_error_text(response.get(message_field))[:200]
+                        message = f"HTTP {status}: {provider} {field}={code} {detail}".rstrip()
+                        write_notify_log(message)
+                        return False, message
             write_notify_log(
                 f"Webhook sent ({cfg.get('provider')}) status={status} kind={event_info['kind']}"
             )
-            return True, f"HTTP {status}: {resp_text or 'ok'}"
+            return True, f"HTTP {status}: {resp_text[:200] or 'ok'}"
     except urllib.error.HTTPError as exc:
         detail = ""
         try:
-            detail = exc.read().decode("utf-8", errors="ignore")[:200]
+            detail = sanitize_error_text(exc.read().decode("utf-8", errors="ignore")[:200])
         except Exception:
             pass
         write_notify_log(f"Webhook HTTPError ({cfg.get('provider')}): {exc.code} {detail}")
         return False, f"HTTP {exc.code}: {detail}"
     except Exception as exc:
-        write_notify_log(f"Webhook error ({cfg.get('provider')}): {exc}")
-        return False, str(exc)
+        safe_err = sanitize_error_text(exc)
+        write_notify_log(f"Webhook error ({cfg.get('provider')}): {safe_err}")
+        return False, safe_err
 
 
 def spawn_background_delivery(event_info):

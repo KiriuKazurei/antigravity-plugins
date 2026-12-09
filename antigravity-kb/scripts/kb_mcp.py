@@ -170,7 +170,7 @@ def resolve_safe_md_path(root_path, rel_path, allow_missing=True):
 
 
 def parse_markdown_meta(text, rel_path=""):
-    lines = text.splitlines()
+    lines = text.lstrip("\ufeff").splitlines()
     title = ""
     tags = []
     aliases = []
@@ -294,7 +294,7 @@ def scan_vault_notes(root_path):
                 st = os.stat(full)
                 if st.st_size > MAX_FILE_BYTES:
                     continue
-                with open(full, "r", encoding="utf-8", errors="replace") as f:
+                with open(full, "r", encoding="utf-8-sig", errors="replace") as f:
                     text = f.read()
             except Exception:
                 continue
@@ -315,7 +315,9 @@ def scan_vault_notes(root_path):
                 }
             )
             if len(notes) >= MAX_SCAN_FILES:
-                return notes
+                break
+        if len(notes) >= MAX_SCAN_FILES:
+            break
     notes.sort(key=lambda n: n["mtime"], reverse=True)
     return notes
 
@@ -425,14 +427,14 @@ def tool_kb_search(args):
     return {"query": query, "tag": tag_filter, "count": min(len(results), limit), "matches": results[:limit]}
 
 
-def find_note_in_vaults(note_ref, vault_arg=None):
+def find_note_in_vaults(note_ref, vault_arg=None, allow_ad_hoc=True):
     ref = str(note_ref or "").strip()
     if not ref:
         raise ValueError("请指定笔记路径或名称")
     if ref.startswith("[[") and ref.endswith("]]"):
         ref = ref[2:-2].split("|", 1)[0].split("#", 1)[0].strip()
 
-    vaults = resolve_vaults(vault_arg)
+    vaults = resolve_vaults(vault_arg, allow_ad_hoc=allow_ad_hoc)
     for v in vaults:
         vpath = v["path"]
         # 1. Exact path check
@@ -464,7 +466,7 @@ def find_note_in_vaults(note_ref, vault_arg=None):
 
 def tool_kb_read(args):
     vault, target, rel_norm = find_note_in_vaults(args.get("note"), args.get("vault"))
-    with open(target, "r", encoding="utf-8", errors="replace") as f:
+    with open(target, "r", encoding="utf-8-sig", errors="replace") as f:
         content = f.read()
     meta = parse_markdown_meta(content, rel_norm)
 
@@ -492,7 +494,7 @@ def tool_kb_read(args):
 
 
 def format_frontmatter_content(content, title=None, tags=None):
-    text = content or ""
+    text = (content or "").lstrip("\ufeff")
     if text.startswith("---\n") or text.startswith("---\r\n"):
         return text
     fm_lines = []
@@ -555,20 +557,23 @@ def tool_kb_append(args):
     note_ref = str(args.get("note") or "").strip()
     append_body = str(args.get("content") or "")
     section = str(args.get("section") or "").strip()
+    vault_arg = args.get("vault")
     if not append_body.strip():
         raise ValueError("追加内容不能为空")
+    if str(vault_arg or "").strip().lower() == "all":
+        raise ValueError("写入/追加操作不支持 vault='all'，请指定单个已注册知识库")
 
     try:
-        vault, target, rel_norm = find_note_in_vaults(note_ref, args.get("vault"))
-        with open(target, "r", encoding="utf-8", errors="replace") as f:
+        vault, target, rel_norm = find_note_in_vaults(note_ref, vault_arg, allow_ad_hoc=False)
+        with open(target, "r", encoding="utf-8-sig", errors="replace") as f:
             existing = f.read()
     except FileNotFoundError:
-        vault = resolve_vaults(args.get("vault"))[0]
+        vault = resolve_vaults(vault_arg, allow_ad_hoc=False)[0]
         target, rel_norm = resolve_safe_md_path(vault["path"], note_ref, allow_missing=True)
         title = os.path.splitext(os.path.basename(rel_norm))[0]
         existing = f"# {title}\n"
 
-    sep = "\n\n" if existing and not existing.endswith("\n\n") else ("\n" if existing and not existing.endswith("\n") else "")
+    sep = "" if (not existing or existing.endswith("\n\n")) else ("\n" if existing.endswith("\n") else "\n\n")
     block = f"## {section}\n\n{append_body}" if section else append_body
     updated = existing + sep + block.rstrip() + "\n"
     atomic_write_text(target, updated)
@@ -607,7 +612,7 @@ def _strip_note_meta(n):
         "tags": n.get("tags", []),
         "excerpt": (n.get("excerpt") or "")[:160],
         "mtime": n.get("mtime", 0),
-        "bytes": n.get("bytes", 0),
+        "bytes": n.get("size", 0),
     }
 
 
@@ -708,7 +713,25 @@ def tool_kb_app_delete_note(args):
     args = args if isinstance(args, dict) else {}
     vault = resolve_vaults(args.get("vault"), allow_ad_hoc=False)[0]
     target, rel_norm = resolve_safe_md_path(vault["path"], args.get("rel_path"), allow_missing=False)
-    os.remove(target)
+    trash = pathlib.Path(vault["path"]).expanduser().resolve() / ".trash"
+    if trash.resolve() != trash or trash in pathlib.Path(target).parents:
+        raise ValueError("回收站路径无效或笔记已在回收站中")
+    trash.mkdir(exist_ok=True)
+    original = pathlib.Path(target)
+    destination = trash / original.name
+    suffix = 0
+    while True:
+        try:
+            destination.touch(exist_ok=False)
+            break
+        except FileExistsError:
+            suffix += 1
+            destination = trash / f"{original.stem} ({suffix}){original.suffix}"
+    try:
+        original.replace(destination)
+    except OSError:
+        destination.unlink()
+        raise
     state = _build_vault_state(vault_arg=vault.get("id"))
     return {
         "ok": True,

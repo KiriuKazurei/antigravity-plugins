@@ -63,12 +63,14 @@ function ensureWorker() {
   const child = spawn(pyBin, [MCP_SCRIPT], {
     cwd: PLUGIN_ROOT,
     env: { ...process.env, PYTHONIOENCODING: 'utf-8' },
+    stdio: ['pipe', 'pipe', 'ignore'],
     windowsHide: true,
   });
   worker.proc = child;
   worker.buf = '';
 
   child.stdout.on('data', (chunk) => {
+    if (worker.proc !== child) return;
     worker.buf += chunk.toString('utf8');
     let nl = worker.buf.indexOf('\n');
     while (nl !== -1) {
@@ -93,16 +95,16 @@ function ensureWorker() {
   });
 
   const onDown = (reason) => {
-    if (worker.proc === child) {
-      worker.proc = null;
-      worker.buf = '';
-    }
+    if (worker.proc !== child) return;
+    worker.proc = null;
+    worker.buf = '';
     for (const [, entry] of worker.pending.entries()) {
       clearTimeout(entry.timer);
       entry.resolve({ isError: true, content: [{ type: 'text', text: reason || 'KB worker exited' }] });
     }
     worker.pending.clear();
   };
+  child.stdin.on('error', (err) => onDown(String(err?.message || err)));
   child.on('error', (err) => onDown(String(err?.message || err)));
   child.on('close', () => onDown('KB worker closed'));
   return child;

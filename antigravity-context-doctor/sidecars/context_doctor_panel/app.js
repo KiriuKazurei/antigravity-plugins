@@ -11,7 +11,7 @@ const app = {
   getHostCapabilities() {
     return {
       message: Boolean(window.sidecar && window.sidecar.agent && typeof window.sidecar.agent.sendMessage === 'function'),
-      updateModelContext: true,
+      updateModelContext: false,
     };
   },
   getHostContext() { return {}; },

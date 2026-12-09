@@ -35,25 +35,41 @@
       .filter((s, i, a) => s && a.indexOf(s) === i);
   }
 
-  async function rpc(action, args = {}) {
-    const fetcher = window.sidecar && typeof window.sidecar.fetch === 'function'
-      ? window.sidecar.fetch.bind(window.sidecar)
-      : window.fetch.bind(window);
-    const resp = await fetcher('/api/rpc', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ action, args }),
-    });
-    return resp.json().catch(() => ({ ok: false, error: '响应解析失败' }));
+  async function rpc(action, args = {}, silent = false) {
+    try {
+      const fetcher = window.sidecar && typeof window.sidecar.fetch === 'function'
+        ? window.sidecar.fetch.bind(window.sidecar)
+        : window.fetch.bind(window);
+      const resp = await fetcher('/api/rpc', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action, args }),
+      });
+      const result = await resp.json();
+      if (resp.ok === false || !result?.ok) {
+        throw new Error(result?.error || '记忆库请求失败');
+      }
+      return result;
+    } catch (err) {
+      if (!silent) showToast(String(err?.message || err));
+      return null;
+    }
+  }
+
+  function updateToast() {
+    const toast = document.querySelector('.toast');
+    if (!toast) return;
+    toast.textContent = state.toast;
+    toast.hidden = !state.toast;
   }
 
   function showToast(msg) {
     state.toast = String(msg || '');
-    if (state.toastTimer) clearTimeout(state.toastTimer);
-    renderShell();
+    clearTimeout(state.toastTimer);
+    updateToast();
     state.toastTimer = setTimeout(() => {
       state.toast = '';
-      renderShell();
+      updateToast();
     }, 2200);
   }
 
@@ -120,7 +136,7 @@
                 <option value="high" ${e.severity === 'high' ? 'selected' : ''}>high</option>
               </select>
             </label>
-            <label>RP 档案 ID <input id="f-rp" value="${esc(e.rp_profile || state.activeRpProfile || '')}" /></label>
+            <label>RP 档案 ID <input id="f-rp" value="${esc(e.kind === 'rp' ? e.rp_profile || state.activeRpProfile : '')}" /></label>
           </div>
           <label>报错指纹 <input id="f-sig" value="${esc(e.error_signature || '')}" /></label>
           <label>标签 <input id="f-tags" value="${esc((e.tags || []).join(', '))}" /></label>
@@ -164,7 +180,7 @@
           </label>
           <div class="row2">
             <label>Top-K <input id="cfg-topk" type="number" min="1" max="8" value="${Number(rc.topK || 3)}" /></label>
-            <label>冷却轮数 <input id="cfg-cooldown" type="number" min="0" max="30" value="${Number(rc.cooldownTurns || 6)}" /></label>
+            <label>冷却轮数 <input id="cfg-cooldown" type="number" min="0" max="30" value="${Number(rc.cooldownTurns ?? 6)}" /></label>
           </div>
           <label style="flex-direction:row;align-items:center;gap:6px;">
             <input type="checkbox" id="cfg-emb-enabled" ${emb.enabled ? 'checked' : ''} /> 启用可选 Embedding API
@@ -282,7 +298,7 @@
           : ''
       }
       <div class="body" id="mem-body">${buildBodyHtml()}</div>
-      ${state.toast ? `<div class="toast">${esc(state.toast)}</div>` : ''}
+      <div class="toast" ${state.toast ? '' : 'hidden'}>${esc(state.toast)}</div>
     `;
 
     const searchEl = document.getElementById('mem-search');
@@ -318,6 +334,13 @@
 
   function bindBodyEvents(scope) {
     if (!scope) return;
+    const kindSelect = scope.querySelector('#f-kind');
+    if (kindSelect) {
+      kindSelect.addEventListener('change', () => {
+        const profile = scope.querySelector('#f-rp');
+        profile.value = kindSelect.value === 'rp' ? state.editing.rp_profile || state.activeRpProfile : '';
+      });
+    }
     const rpSel = scope.querySelector('#rp-select');
     if (rpSel) {
       rpSel.addEventListener('change', async (e) => {
@@ -342,7 +365,7 @@
         kind: state.tab === 'mistake' || state.tab === 'rp' ? state.tab : 'long_term',
         category: state.tab === 'mistake' ? 'bug' : state.tab === 'rp' ? 'event' : 'workflow',
         severity: 'medium',
-        rp_profile: state.activeRpProfile,
+        rp_profile: state.tab === 'rp' ? state.activeRpProfile : '',
         tags: [],
         pinned: false,
       };
@@ -361,13 +384,14 @@
       return;
     }
     if (act === 'save-edit') {
+      const kind = document.getElementById('f-kind').value;
       const payload = {
         id: state.editing && state.editing.id,
-        kind: document.getElementById('f-kind').value,
+        kind,
         category: document.getElementById('f-category').value.trim(),
         title: document.getElementById('f-title').value.trim(),
         severity: document.getElementById('f-severity').value,
-        rp_profile: document.getElementById('f-rp').value.trim(),
+        rp_profile: kind === 'rp' ? document.getElementById('f-rp').value.trim() : '',
         error_signature: document.getElementById('f-sig').value.trim(),
         tags: parseTags(document.getElementById('f-tags').value),
         content: document.getElementById('f-content').value.trim(),
@@ -378,27 +402,27 @@
         state.editing = null;
         showToast('记忆已保存');
         await refreshState();
-      } else {
-        showToast((res && res.error) || '保存失败');
       }
       return;
     }
     if (act === 'pin') {
       const m = state.items.find((x) => x.id === id);
       if (m) {
-        await rpc('update', { id, pinned: !m.pinned });
-        await refreshState();
+        const res = await rpc('update', { id, pinned: !m.pinned });
+        if (res) await refreshState();
       }
       return;
     }
     if (act === 'approve') {
-      await rpc('update', { id, status: 'active' });
+      const res = await rpc('update', { id, status: 'active' });
+      if (!res) return;
       showToast('已转正为正式记忆');
       await refreshState();
       return;
     }
     if (act === 'delete') {
-      await rpc('delete', { id, hard_delete: false });
+      const res = await rpc('delete', { id, hard_delete: false });
+      if (!res) return;
       showToast('已归档');
       await refreshState();
       return;
@@ -456,7 +480,7 @@
           ...((state.config && state.config.recall) || {}),
           enabled: document.getElementById('cfg-recall-enabled').checked,
           topK: Number(document.getElementById('cfg-topk').value) || 3,
-          cooldownTurns: Number(document.getElementById('cfg-cooldown').value) || 6,
+          cooldownTurns: Number(document.getElementById('cfg-cooldown').value || 6),
         },
         embedding: {
           ...((state.config && state.config.embedding) || {}),
@@ -504,7 +528,7 @@
     const prevSig = stateSignature(state.items, state.stats, state.rpProfiles, state.activeRpProfile);
     let changed = !silent;
     try {
-      const res = await rpc('get_state', { limit: 300 });
+      const res = await rpc('get_state', { limit: 300 }, silent);
       if (res && res.ok) {
         const nextItems = res.items || [];
         const nextStats = res.stats || state.stats;
@@ -525,8 +549,6 @@
             activeRpProfile: state.activeRpProfile,
           }));
         } catch {}
-      } else if (!silent && res && res.error) {
-        showToast(res.error);
       }
     } catch (err) {
       if (!silent) showToast(String(err?.message || err));

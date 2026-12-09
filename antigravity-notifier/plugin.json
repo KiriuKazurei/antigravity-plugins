@@ -1,7 +1,7 @@
 {
   "name": "antigravity-notifier",
   "displayName": "Antigravity 任务通知与远程推送",
-  "version": "2.0.1",
+  "version": "2.0.2",
   "description": "面向 Antigravity 的零补丁官方 MCP App 左侧栏任务通知与远程推送插件：基于官方 Stop Hook 与左侧栏全局入口，支持飞书/企业微信/Discord/Telegram/自定义 Webhook 推送。",
   "author": "Antigravity Community",
   "suggestedPrompts": [

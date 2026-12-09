@@ -41,7 +41,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     TRACKMOUSEEVENT, VK_ESCAPE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DispatchMessageW, GetSystemMetrics, GetWindowLongPtrW,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetSystemMetrics,
+    GetWindowLongPtrW,
     MessageBoxW, PeekMessageW, RegisterClassW, SetLayeredWindowAttributes,
     SetWindowDisplayAffinity, SetWindowLongPtrW, SetWindowPos, ShowWindow, SystemParametersInfoW,
     TranslateMessage, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, HWND_TOPMOST, IDYES, LWA_ALPHA,
@@ -124,9 +125,32 @@ struct FullControlInner {
     actions_used: u32,
     max_actions: u32,
     dirty: bool,
+    ui_ready: bool,
+    ui_failed: bool,
+    hotkey_registered: bool,
 }
 
 impl FullControlInner {
+    fn ensure_ui_guardrail_ready(&self) -> Result<(), String> {
+        if self.ui_failed || !self.ui_ready {
+            return Err(
+                "FULL_CONTROL_UI_UNAVAILABLE: 全屏警示边框与急停按钮未就绪，出于安全考虑已拒绝授予「完全控制电脑」权限。"
+                    .to_string(),
+            );
+        }
+        Ok(())
+    }
+
+    fn emergency_hotkey_label(&self) -> String {
+        if self.hotkey_registered {
+            "Ctrl+Alt+Esc".to_string()
+        } else if self.active {
+            "unavailable (use stop button)".to_string()
+        } else {
+            "Ctrl+Alt+Esc (pending)".to_string()
+        }
+    }
+
     fn check_and_expire(&mut self) {
         if !self.active {
             return;
@@ -174,6 +198,9 @@ impl FullControlManager {
             actions_used: 0,
             max_actions: DEFAULT_MAX_ACTIONS,
             dirty: false,
+            ui_ready: false,
+            ui_failed: false,
+            hotkey_registered: false,
         }));
 
         let thread_inner = inner.clone();
@@ -196,7 +223,7 @@ impl FullControlManager {
                     reason: g.reason.clone(),
                     remaining_seconds: g.remaining_seconds(),
                     remaining_actions: g.remaining_actions(),
-                    emergency_hotkey: "Ctrl+Alt+Esc".to_string(),
+                    emergency_hotkey: g.emergency_hotkey_label(),
                     screen_width: sw,
                     screen_height: sh,
                 }
@@ -251,6 +278,30 @@ impl FullControlManager {
             }
         }
 
+        // Wait briefly for the overlay UI thread to finish initializing windows
+        let wait_deadline = Instant::now() + Duration::from_millis(500);
+        loop {
+            let (ready, failed) = {
+                let g = self
+                    .inner
+                    .lock()
+                    .map_err(|_| "FullControl state lock poisoned".to_string())?;
+                (g.ui_ready, g.ui_failed)
+            };
+            if ready || failed || Instant::now() >= wait_deadline {
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+
+        {
+            let g = self
+                .inner
+                .lock()
+                .map_err(|_| "FullControl state lock poisoned".to_string())?;
+            g.ensure_ui_guardrail_ready()?;
+        }
+
         let prompt = format!(
             "Antigravity 正在申请「完全控制电脑」高危权限。\n\n\
              申请原因：{}\n\
@@ -286,6 +337,7 @@ impl FullControlManager {
                 .inner
                 .lock()
                 .map_err(|_| "FullControl state lock poisoned".to_string())?;
+            g.ensure_ui_guardrail_ready()?;
             g.active = true;
             g.revoked_by_user = false;
             g.revoked_at = None;
@@ -651,6 +703,9 @@ pub fn capture_screen(
     save_path: Option<&str>,
 ) -> Result<ScreenCaptureResult, String> {
     mgr.ensure_active()?;
+    if let Some(path) = save_path {
+        crate::capture::validate_screenshot_save_path(path)?;
+    }
     let start = Instant::now();
 
     let (origin_x, origin_y, w, h) = unsafe {
@@ -1030,7 +1085,7 @@ fn run_full_control_ui_thread(inner: Arc<Mutex<FullControlInner>>) {
             | WS_EX_TOOLWINDOW;
 
         let mut borders: [HWND; 4] = [HWND::default(); 4];
-        for slot in &mut borders {
+        for (idx, slot) in borders.iter_mut().enumerate() {
             match CreateWindowExW(
                 border_ex,
                 border_cls,
@@ -1053,7 +1108,19 @@ fn run_full_control_ui_thread(inner: Arc<Mutex<FullControlInner>>) {
                     );
                     *slot = h;
                 }
-                Err(_) => return,
+                Err(_) => {
+                    for created in &borders[..idx] {
+                        if !created.0.is_null() {
+                            let _ = DestroyWindow(*created);
+                        }
+                    }
+                    if let Ok(mut g) = inner.lock() {
+                        g.ui_failed = true;
+                        g.ui_ready = false;
+                        g.active = false;
+                    }
+                    return;
+                }
             }
         }
 
@@ -1074,7 +1141,19 @@ fn run_full_control_ui_thread(inner: Arc<Mutex<FullControlInner>>) {
             None,
         ) {
             Ok(h) => h,
-            Err(_) => return,
+            Err(_) => {
+                for created in &borders {
+                    if !created.0.is_null() {
+                        let _ = DestroyWindow(*created);
+                    }
+                }
+                if let Ok(mut g) = inner.lock() {
+                    g.ui_failed = true;
+                    g.ui_ready = false;
+                    g.active = false;
+                }
+                return;
+            }
         };
 
         let _ = SetWindowDisplayAffinity(
@@ -1090,6 +1169,11 @@ fn run_full_control_ui_thread(inner: Arc<Mutex<FullControlInner>>) {
         });
         let btn_state_ptr = Box::into_raw(btn_state);
         SetWindowLongPtrW(stop_hwnd, GWLP_USERDATA, btn_state_ptr as isize);
+
+        if let Ok(mut g) = inner.lock() {
+            g.ui_ready = true;
+            g.ui_failed = false;
+        }
 
         let mut is_shown = false;
         let mut hotkey_registered = false;
@@ -1118,6 +1202,9 @@ fn run_full_control_ui_thread(inner: Arc<Mutex<FullControlInner>>) {
                         .is_ok()
                     {
                         hotkey_registered = true;
+                    }
+                    if let Ok(mut g) = inner.lock() {
+                        g.hotkey_registered = hotkey_registered;
                     }
                 }
 
@@ -1178,6 +1265,9 @@ fn run_full_control_ui_thread(inner: Arc<Mutex<FullControlInner>>) {
                     let _ = UnregisterHotKey(stop_hwnd, HOTKEY_EMERGENCY_STOP_ID);
                     hotkey_registered = false;
                 }
+                if let Ok(mut g) = inner.lock() {
+                    g.hotkey_registered = false;
+                }
                 for b in &borders {
                     let _ = ShowWindow(*b, SW_HIDE);
                 }
@@ -1187,5 +1277,60 @@ fn run_full_control_ui_thread(inner: Arc<Mutex<FullControlInner>>) {
 
             thread::sleep(Duration::from_millis(25));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_inner(ui_ready: bool, ui_failed: bool, hotkey_registered: bool) -> FullControlInner {
+        FullControlInner {
+            active: false,
+            revoked_by_user: false,
+            revoked_at: None,
+            expired_reason: None,
+            reason: String::new(),
+            expires_at: None,
+            actions_used: 0,
+            max_actions: DEFAULT_MAX_ACTIONS,
+            dirty: false,
+            ui_ready,
+            ui_failed,
+            hotkey_registered,
+        }
+    }
+
+    #[test]
+    fn guardrail_rejects_when_ui_failed_or_not_ready() {
+        let failed = make_inner(false, true, false);
+        assert!(failed.ensure_ui_guardrail_ready().is_err());
+
+        let not_ready = make_inner(false, false, false);
+        assert!(not_ready.ensure_ui_guardrail_ready().is_err());
+
+        let ready = make_inner(true, false, false);
+        assert!(ready.ensure_ui_guardrail_ready().is_ok());
+    }
+
+    #[test]
+    fn request_permission_refuses_without_dialog_when_ui_failed() {
+        let mgr = FullControlManager {
+            inner: Arc::new(Mutex::new(make_inner(false, true, false))),
+        };
+        let err = mgr
+            .request_permission("test", Some(60), Some(10))
+            .expect_err("must reject when UI guardrail failed");
+        assert!(err.contains("FULL_CONTROL_UI_UNAVAILABLE"));
+        assert!(!mgr.status().active);
+    }
+
+    #[test]
+    fn emergency_hotkey_label_reflects_registration_state() {
+        let mut inner = make_inner(true, false, false);
+        inner.active = true;
+        assert_ne!(inner.emergency_hotkey_label(), "Ctrl+Alt+Esc");
+        inner.hotkey_registered = true;
+        assert_eq!(inner.emergency_hotkey_label(), "Ctrl+Alt+Esc");
     }
 }

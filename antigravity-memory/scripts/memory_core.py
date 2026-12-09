@@ -778,6 +778,7 @@ class MemoryStore:
                 hits_by_id[row["id"]] = (int(row["hit_count"] or 0), str(row["last_hit_at"] or ""))
 
             seen_paths = set()
+            seen_ids = set()
             for fpath in self._iter_markdown_files():
                 norm_path = os.path.abspath(fpath)
                 seen_paths.add(norm_path)
@@ -788,6 +789,7 @@ class MemoryStore:
                     continue
                 prev = existing.get(norm_path)
                 if not force and prev and abs(prev[1] - mtime) < 1e-4:
+                    seen_ids.add(prev[0])
                     continue
                 try:
                     with open(norm_path, "r", encoding="utf-8", errors="replace") as f:
@@ -796,6 +798,7 @@ class MemoryStore:
                     continue
                 chash = self._compute_hash(raw)
                 if not force and prev and prev[2] == chash:
+                    seen_ids.add(prev[0])
                     conn.execute("UPDATE memories SET mtime = ? WHERE id = ?", (mtime, prev[0]))
                     continue
                 stem = pathlib.Path(norm_path).stem
@@ -816,10 +819,11 @@ class MemoryStore:
                     if len(parts) >= 3 and not rec["rp_profile"]:
                         rec["rp_profile"] = sanitize_profile_id(parts[1])
                 self._upsert_row(conn, rec, norm_path, mtime, chash)
+                seen_ids.add(rec["id"])
 
             # 清理磁盘上已移除的文件索引
             for old_path, (old_id, _, _) in existing.items():
-                if old_path not in seen_paths:
+                if old_path not in seen_paths and old_id not in seen_ids:
                     conn.execute("DELETE FROM memories WHERE id = ?", (old_id,))
                     conn.execute("DELETE FROM memories_fts WHERE id = ?", (old_id,))
                     conn.execute("DELETE FROM memory_embeddings WHERE memory_id = ?", (old_id,))
@@ -942,6 +946,8 @@ class MemoryStore:
         if kind == "rp":
             scope = "rp"
             rp_profile = sanitize_profile_id(rp_profile or self.cfg.get("activeRpProfile") or "default") or "default"
+        else:
+            rp_profile = ""
 
         title = str(title or "").strip()
         content = str(content or "").strip()
@@ -1051,8 +1057,9 @@ class MemoryStore:
             rec["scope"] = "rp"
             if not rec["rp_profile"]:
                 rec["rp_profile"] = sanitize_profile_id(self.cfg.get("activeRpProfile") or "default") or "default"
-        elif old_kind == "rp" and rec["kind"] != "rp" and rec["scope"] == "rp":
-            rec["scope"] = "global"
+        else:
+            if old_kind == "rp" and rec["scope"] == "rp":
+                rec["scope"] = "global"
             rec["rp_profile"] = ""
         if status is not None and status in VALID_STATUSES:
             rec["status"] = status
@@ -1209,7 +1216,7 @@ class MemoryStore:
         with self._connect() as conn:
             if match_expr:
                 sql = f"""
-                    SELECT m.*, bm25(memories_fts, 3.0, 1.0, 2.5, 4.0) AS bm25_rank
+                    SELECT m.*, bm25(memories_fts, 0.0, 3.0, 1.0, 2.5, 4.0) AS bm25_rank
                     FROM memories_fts f
                     JOIN memories m ON m.id = f.id
                     WHERE memories_fts MATCH ? AND {where}
@@ -1218,7 +1225,10 @@ class MemoryStore:
                 """
                 try:
                     rows = conn.execute(sql, [match_expr] + params).fetchall()
-                except sqlite3.OperationalError:
+                except sqlite3.OperationalError as exc:
+                    if not str(exc).startswith(("fts5: syntax error", "unterminated string",
+                                                "malformed MATCH expression")):
+                        raise
                     rows = []
                 for idx, row in enumerate(rows):
                     rec = self._row_to_dict(row)
@@ -1253,14 +1263,18 @@ class MemoryStore:
                 emb_model = str(self.cfg.get("embedding", {}).get("model") or "").strip()
                 if q_vec and emb_model:
                     emb_rows = conn.execute(
-                        "SELECT memory_id, vector_json FROM memory_embeddings WHERE model = ?",
-                        (emb_model,),
-                    ).fetchall()
+                        f"""SELECT e.memory_id, e.vector_json, m.tags_json
+                            FROM memory_embeddings e JOIN memories m ON m.id = e.memory_id
+                            WHERE e.model = ? AND {where}""",
+                        [emb_model, *params],
+                    )
                     vec_scores = []
                     for er in emb_rows:
                         mid = er["memory_id"]
-                        if mid not in candidates:
-                            continue
+                        if filter_tags:
+                            tags_low = [tag.lower() for tag in json.loads(er["tags_json"])]
+                            if not all(tag in tags_low for tag in filter_tags):
+                                continue
                         try:
                             m_vec = json.loads(er["vector_json"])
                             sim = cosine_similarity(q_vec, m_vec)
@@ -1269,7 +1283,15 @@ class MemoryStore:
                         except Exception:
                             continue
                     vec_scores.sort(key=lambda x: x[1], reverse=True)
-                    for pos, (mid, sim) in enumerate(vec_scores[:20], start=1):
+                    top_vectors = vec_scores[:20]
+                    missing = [mid for mid, _ in top_vectors if mid not in candidates]
+                    if missing:
+                        placeholders = ", ".join("?" for _ in missing)
+                        for row in conn.execute(f"SELECT * FROM memories WHERE id IN ({placeholders})", missing):
+                            candidates[row["id"]] = {"rec": self._row_to_dict(row), "bm25_score": 0.0, "bm25_pos": None}
+                    for pos, (mid, sim) in enumerate(top_vectors, start=1):
+                        if mid not in candidates:
+                            continue  # Deleted between ranking and loading.
                         candidates[mid]["vec_score"] = sim
                         candidates[mid]["vec_pos"] = pos
 
@@ -1505,9 +1527,11 @@ class MemoryStore:
 
         state = self._load_session_state(conversation_id)
         injected_turns = state.get("injected_turns") if isinstance(state.get("injected_turns"), dict) else {}
-        cooldown = int(recall_cfg.get("cooldownTurns") or 6)
+        configured_cooldown = recall_cfg.get("cooldownTurns")
+        cooldown = int(configured_cooldown) if configured_cooldown not in (None, "") else 6
         top_k = int(recall_cfg.get("topK") or 3)
-        min_score = float(recall_cfg.get("minScore") or 0.45)
+        configured_score = recall_cfg.get("minScore")
+        min_score = float(configured_score) if configured_score not in (None, "") else 0.45
         max_chars = int(recall_cfg.get("preInvocationMaxChars") or 1200)
 
         # 提取尚未消化的近期工具报错

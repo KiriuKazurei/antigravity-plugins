@@ -179,6 +179,21 @@ def load_core_host_module():
     return load_python_module("_agy_core_plugin_host", core_host)
 
 
+def is_legacy_host_file(base_dir, rel):
+    full_rel = os.path.join(base_dir, rel)
+    if not os.path.exists(full_rel):
+        return False
+    if rel == "hooks.json":
+        try:
+            with open(full_rel, "r", encoding="utf-8") as hf:
+                hraw = hf.read()
+            if "session_hook" not in hraw and "plugin_host" not in hraw:
+                return False
+        except Exception:
+            pass
+    return True
+
+
 def check_core_consistency(plugins):
     core_host = os.path.join(CORE_DIR, "plugin_host.py")
     core_loader = os.path.join(CORE_DIR, "pluginLoader.js")
@@ -197,19 +212,49 @@ def check_core_consistency(plugins):
             if p["ui_scripts"]:
                 errors.append(f"{p['dir_name']}: 纯 mcp-app 插件不应在 plugin.json 中声明 uiScripts")
             for rel in LEGACY_HOST_FILES:
-                full_rel = os.path.join(p["path"], rel)
-                if not os.path.exists(full_rel):
+                if not is_legacy_host_file(p["path"], rel):
                     continue
-                if rel == "hooks.json":
-                    try:
-                        with open(full_rel, "r", encoding="utf-8") as hf:
-                            hraw = hf.read()
-                        if "session_hook" not in hraw and "plugin_host" not in hraw:
-                            continue
-                    except Exception:
-                        pass
                 errors.append(f"{p['dir_name']}: 纯 mcp-app 插件存在残留宿主文件 {rel}")
     return len(errors) == 0, errors
+
+
+def list_checked_mcp_tools(mod, directory, server_key, max_len, errors):
+    response = mod.handle_rpc_request({"jsonrpc": "2.0", "id": 4, "method": "tools/list", "params": {}})
+    tools = response["result"]["tools"]
+    if not isinstance(tools, list):
+        raise ValueError("tools/list 必须返回工具列表")
+    tool_map = {}
+    for tool in tools:
+        name = tool["name"]
+        if not isinstance(name, str) or not name:
+            raise ValueError("tools/list 返回无效工具名")
+        full_name = f"mcp_{directory}_{server_key}_{name}"
+        if len(full_name) > max_len or not TOOL_NAME_RE.fullmatch(full_name):
+            errors.append(f"{directory}: 工具全名 '{full_name}' 长度 {len(full_name)} 违反 ^[a-zA-Z0-9_-]{{1,{max_len}}}$")
+        tool_map[name] = tool
+    return tool_map
+
+
+def check_sidecar_tools(plugin, key, server, max_len, errors):
+    directory = plugin["dir_name"]
+    try:
+        if not isinstance(server, dict) or not isinstance(server.get("command"), str) or not server["command"].strip():
+            raise ValueError("缺少有效 command")
+        args = server.get("args")
+        prefix = "${PLUGIN_ROOT}/"
+        if not isinstance(args, list) or not all(isinstance(arg, str) for arg in args):
+            raise ValueError("args 必须是字符串数组")
+        scripts = [arg[len(prefix):] for arg in args if arg.startswith(prefix) and arg.endswith(".py")]
+        if len(scripts) != 1:
+            raise ValueError("args 需要指定一个插件内的 Python MCP 入口")
+        root = os.path.realpath(plugin["path"])
+        script = os.path.realpath(os.path.join(root, scripts[0]))
+        if os.path.commonpath([root, script]) != root:
+            raise ValueError("MCP 入口超出插件目录")
+        mod = load_python_module(f"_agy_check_{directory}_{key}", script)
+        list_checked_mcp_tools(mod, directory, key, max_len, errors)
+    except Exception as exc:
+        errors.append(f"{directory}: mcp_config.json serverKey '{key}' 校验失败: {exc}")
 
 
 def validate_registry_and_mcp(plugins):
@@ -230,31 +275,40 @@ def validate_registry_and_mcp(plugins):
             continue
 
         mcp_spec = p.get("mcp")
-        if not mcp_spec:
+        sidecar = p["kind"] == "sidecar-mcp"
+        if not mcp_spec and not sidecar:
+            continue
+
+        mcp_cfg_path = os.path.join(p["path"], "mcp_config.json")
+        mcp_cfg = read_json_safe(mcp_cfg_path)
+        servers = mcp_cfg.get("mcpServers") if isinstance(mcp_cfg, dict) else None
+        if not isinstance(servers, dict) or not servers:
+            errors.append(f"{p['dir_name']}: 缺少有效 mcp_config.json")
+            continue
+        for key, server in servers.items():
+            if not key.strip() or key != key.strip():
+                errors.append(f"{p['dir_name']}: mcp_config.json serverKey '{key}' 无效")
+            if key.startswith("antigravity-"):
+                errors.append(f"{p['dir_name']}: serverKey '{key}' 不应包含冗余前缀 antigravity-")
+            if key in seen_server_keys:
+                errors.append(f"{p['dir_name']}: serverKey '{key}' 与 {seen_server_keys[key]} 冲突")
+            seen_server_keys[key] = p["dir_name"]
+            if sidecar:
+                check_sidecar_tools(p, key, server, max_len, errors)
+        if sidecar:
             continue
 
         skey = str(mcp_spec.get("serverKey") or "").strip()
         if not skey:
             errors.append(f"{p['dir_name']}: registry 缺少 mcp.serverKey")
             continue
-        if skey.startswith("antigravity-"):
-            errors.append(f"{p['dir_name']}: serverKey '{skey}' 不应包含冗余前缀 antigravity-")
-        if skey in seen_server_keys:
-            errors.append(f"{p['dir_name']}: serverKey '{skey}' 与 {seen_server_keys[skey]} 冲突")
-        seen_server_keys[skey] = p["dir_name"]
-
-        mcp_cfg_path = os.path.join(p["path"], "mcp_config.json")
-        mcp_cfg = read_json_safe(mcp_cfg_path)
-        if not isinstance(mcp_cfg, dict) or not isinstance(mcp_cfg.get("mcpServers"), dict):
-            errors.append(f"{p['dir_name']}: 缺少有效 mcp_config.json")
-            continue
-        cfg_keys = list(mcp_cfg["mcpServers"].keys())
+        cfg_keys = list(servers)
         if cfg_keys != [skey]:
             errors.append(f"{p['dir_name']}: mcp_config.json server keys {cfg_keys} 与 registry ['{skey}'] 不一致")
         else:
-            args = mcp_cfg["mcpServers"][skey].get("args") or []
+            args = servers[skey].get("args") if isinstance(servers[skey], dict) else None
             expected_arg = f"${{PLUGIN_ROOT}}/{mcp_spec['script']}"
-            if expected_arg not in args:
+            if not isinstance(args, list) or expected_arg not in args:
                 errors.append(f"{p['dir_name']}: mcp_config.json args 应包含 '{expected_arg}'")
 
         html_path = os.path.join(p["path"], "app", "dist", "app.html")
@@ -299,17 +353,7 @@ def validate_registry_and_mcp(plugins):
             if not contents or not str(contents[0].get("text") or "").strip():
                 errors.append(f"{p['dir_name']}: resources/read({expected_uri}) 返回空内容")
 
-            tlist = mod.handle_rpc_request({"jsonrpc": "2.0", "id": 4, "method": "tools/list", "params": {}})
-            tools = (tlist or {}).get("result", {}).get("tools", [])
-            tool_map = {}
-            for t in tools:
-                tname = str(t.get("name") or "")
-                tool_map[tname] = t
-                full_name = f"mcp_{p['dir_name']}_{skey}_{tname}"
-                if len(full_name) > max_len or not TOOL_NAME_RE.match(full_name):
-                    errors.append(
-                        f"{p['dir_name']}: 工具全名 '{full_name}' 长度 {len(full_name)} 违反 ^[a-zA-Z0-9_-]{{1,{max_len}}}$"
-                    )
+            tool_map = list_checked_mcp_tools(mod, p["dir_name"], skey, max_len, errors)
 
             actual_eps = []
             for tname, t in tool_map.items():
@@ -374,7 +418,7 @@ def count_unsynced_files(plugin):
             diff_count += 1
     if plugin["kind"] == "mcp-app":
         for rel in LEGACY_HOST_FILES:
-            if os.path.exists(os.path.join(dst_dir, rel)):
+            if is_legacy_host_file(dst_dir, rel):
                 diff_count += 1
     return diff_count
 
@@ -396,7 +440,7 @@ def sync_single_plugin(plugin):
     if plugin["kind"] == "mcp-app":
         for rel in LEGACY_HOST_FILES:
             stale = os.path.join(dst_dir, rel)
-            if os.path.isfile(stale):
+            if os.path.isfile(stale) and is_legacy_host_file(dst_dir, rel):
                 try:
                     os.remove(stale)
                     copied += 1
@@ -594,15 +638,24 @@ def cmd_test(plugins):
                 failed += 1
                 print(f"!!! 失败: {p['name']}/runtime/{t} (exit={proc.returncode})")
 
-    print("\n=== 4. 运行宿主防冲突与增量合并单元测试 ===")
-    coexist_test = os.path.join(SCRIPT_DIR, "test_plugin_host_coexistence.py")
-    if os.path.exists(coexist_test):
+    print("\n=== 4. 运行底座与宿主管理单元测试 ===")
+    for script_test in ("test_manage_plugins.py", "test_plugin_host_coexistence.py"):
+        test_path = os.path.join(SCRIPT_DIR, script_test)
+        if os.path.exists(test_path):
+            ran += 1
+            print(f">>> 运行 scripts/{script_test}")
+            proc = subprocess.run([sys.executable, test_path], cwd=WORKSPACE_DIR, check=False)
+            if proc.returncode != 0:
+                failed += 1
+                print(f"!!! 失败: scripts/{script_test} (exit={proc.returncode})")
+    core_loader_test = os.path.join(SCRIPT_DIR, "test_core_plugin_loader.js")
+    if os.path.exists(core_loader_test):
         ran += 1
-        print(">>> 运行 scripts/test_plugin_host_coexistence.py")
-        proc = subprocess.run([sys.executable, coexist_test], cwd=WORKSPACE_DIR, check=False)
+        print(">>> 运行 scripts/test_core_plugin_loader.js")
+        proc = subprocess.run(["node", core_loader_test], cwd=WORKSPACE_DIR, check=False)
         if proc.returncode != 0:
             failed += 1
-            print(f"!!! 失败: scripts/test_plugin_host_coexistence.py (exit={proc.returncode})")
+            print(f"!!! 失败: scripts/test_core_plugin_loader.js (exit={proc.returncode})")
 
     print(f"\n=== 测试汇总: 共 {ran} 项，失败 {failed} 项 ===")
     return 0 if failed == 0 else 1

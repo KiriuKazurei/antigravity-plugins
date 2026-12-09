@@ -44,6 +44,23 @@ async function callTool(name, args = {}) {
   return JSON.parse(res?.content?.[0]?.text || '{}');
 }
 
+function readFormDraft(base) {
+  return {
+    ...base,
+    enabled: Boolean(document.getElementById('nt-enabled')?.checked),
+    provider: document.getElementById('nt-provider')?.value || 'feishu',
+    webhookUrl: document.getElementById('nt-url')?.value ?? base.webhookUrl ?? '',
+    secret: document.getElementById('nt-secret')?.value ?? base.secret ?? '',
+    telegramBotToken: document.getElementById('nt-tg-token')?.value ?? base.telegramBotToken ?? '',
+    telegramChatId: document.getElementById('nt-tg-chat')?.value ?? base.telegramChatId ?? '',
+    titlePrefix: document.getElementById('nt-prefix')?.value ?? base.titlePrefix ?? 'Antigravity',
+    notifyOnComplete: Boolean(document.getElementById('nt-on-done')?.checked),
+    notifyOnError: Boolean(document.getElementById('nt-on-err')?.checked),
+    notifyOnMaxLimit: Boolean(document.getElementById('nt-on-limit')?.checked),
+    notifyOnCancel: Boolean(document.getElementById('nt-on-cancel')?.checked),
+  };
+}
+
 function render() {
   const root = document.getElementById('app');
   if (!root) return;
@@ -84,14 +101,14 @@ function render() {
           </div>
           ${
             isTg
-              ? `<div class="nt-field"><span class="nt-label">Telegram Bot Token</span><input class="nt-input" id="nt-tg-token" value="${escapeHtml(c.telegramBotToken)}" placeholder="123456:ABC-DEF..." /></div>
+              ? `<div class="nt-field"><span class="nt-label">Telegram Bot Token</span><input class="nt-input" type="password" id="nt-tg-token" value="${escapeHtml(c.telegramBotToken)}" placeholder="123456:ABC-DEF..." /></div>
                  <div class="nt-field"><span class="nt-label">Telegram Chat ID</span><input class="nt-input" id="nt-tg-chat" value="${escapeHtml(c.telegramChatId)}" placeholder="123456789" /></div>`
               : `<div class="nt-field"><span class="nt-label">Webhook URL</span><input class="nt-input" id="nt-url" value="${escapeHtml(c.webhookUrl)}" placeholder="https://open.feishu.cn/open-apis/bot/v2/hook/..." /></div>
-                 <div class="nt-field"><span class="nt-label">签名密钥 Secret（可选，飞书加签）</span><input class="nt-input" id="nt-secret" value="${escapeHtml(c.secret)}" placeholder="留空则不加签" /></div>`
+                 <div class="nt-field"><span class="nt-label">签名密钥 Secret（可选，飞书加签）</span><input class="nt-input" type="password" id="nt-secret" value="${escapeHtml(c.secret)}" placeholder="留空则不加签" /></div>`
           }
           <div class="nt-field">
             <span class="nt-label">消息标题前缀</span>
-            <input class="nt-input" id="nt-prefix" value="${escapeHtml(c.titlePrefix || 'Antigravity')}" />
+            <input class="nt-input" id="nt-prefix" value="${escapeHtml(c.titlePrefix ?? 'Antigravity')}" />
           </div>
           <div class="nt-checks">
             <label class="nt-check"><input type="checkbox" id="nt-on-done" ${c.notifyOnComplete ? 'checked' : ''} /> 任务完成时推送</label>
@@ -106,33 +123,20 @@ function render() {
           </div>
         </div>
         <div class="nt-card">
-          <div class="nt-card-title">最近推送日志 (${state.logs.length})</div>
-          <div class="nt-log">${state.logs.length ? escapeHtml(state.logs.join('\n')) : '暂无推送记录。'}</div>
+          <div class="nt-card-title" id="nt-log-title">最近推送日志 (${state.logs.length})</div>
+          <div class="nt-log" id="nt-log">${state.logs.length ? escapeHtml(state.logs.join('\n')) : '暂无推送记录。'}</div>
         </div>
       </div>
     </div>
     <div class="nt-toast ${state.toast ? 'show' : ''}" id="nt-toast">${escapeHtml(state.toast)}</div>
   `;
 
-  document.getElementById('nt-provider').onchange = (e) => {
-    state.config = { ...c, provider: e.target.value };
+  document.getElementById('nt-provider').onchange = () => {
+    state.config = readFormDraft(c);
     render();
   };
   document.getElementById('nt-save-btn').onclick = async () => {
-    const next = {
-      ...c,
-      enabled: Boolean(document.getElementById('nt-enabled')?.checked),
-      provider: document.getElementById('nt-provider')?.value || 'feishu',
-      webhookUrl: document.getElementById('nt-url')?.value ?? c.webhookUrl ?? '',
-      secret: document.getElementById('nt-secret')?.value ?? c.secret ?? '',
-      telegramBotToken: document.getElementById('nt-tg-token')?.value ?? c.telegramBotToken ?? '',
-      telegramChatId: document.getElementById('nt-tg-chat')?.value ?? c.telegramChatId ?? '',
-      titlePrefix: document.getElementById('nt-prefix')?.value || 'Antigravity',
-      notifyOnComplete: Boolean(document.getElementById('nt-on-done')?.checked),
-      notifyOnError: Boolean(document.getElementById('nt-on-err')?.checked),
-      notifyOnMaxLimit: Boolean(document.getElementById('nt-on-limit')?.checked),
-      notifyOnCancel: Boolean(document.getElementById('nt-on-cancel')?.checked),
-    };
+    const next = readFormDraft(c);
     try {
       const data = await callTool('app_save_config', { config: next });
       state.config = data.config;
@@ -146,10 +150,11 @@ function render() {
   document.getElementById('nt-test-btn').onclick = async () => {
     showToast('正在发送测试推送…');
     try {
+      await callTool('app_save_config', { config: readFormDraft(c) });
       const data = await callTool('app_test_push', {});
-      state.config = data.config || state.config;
       state.logs = data.logs || [];
-      render();
+      document.getElementById('nt-log-title').textContent = `最近推送日志 (${state.logs.length})`;
+      document.getElementById('nt-log').textContent = state.logs.join('\n') || '暂无推送记录。';
       showToast(data.testResult?.message || '测试推送已触发');
     } catch (err) {
       showToast(err.message);
@@ -175,7 +180,7 @@ function applyTheme(ctx) {
 
 app.ontoolinput = () => {};
 app.ontoolresult = (res) => {
-  if (res?.structuredContent) {
+  if (res?.structuredContent && !res.structuredContent.redacted) {
     state.hasToolResult = true;
     state.config = res.structuredContent.config;
     state.logs = res.structuredContent.logs || [];

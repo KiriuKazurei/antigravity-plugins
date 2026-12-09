@@ -9,7 +9,7 @@ console.log('Testing antigravity-usage-dashboard and pluginLoader.js...');
 
 const widgetPath = path.join(__dirname, 'usage-dashboard.js');
 const manifestPath = path.join(__dirname, '..', 'plugin.json');
-const loaderPath = path.join(__dirname, '..', 'scripts', 'pluginLoader.js');
+const loaderPath = path.join(__dirname, '..', '..', 'core', 'pluginLoader.js');
 
 assert(fs.existsSync(widgetPath), 'usage-dashboard.js must exist');
 assert(fs.existsSync(manifestPath), 'plugin.json must exist');
@@ -83,6 +83,54 @@ const ctx = vm.createContext({
 vm.runInContext(widgetCode, ctx);
 const hooks = sandboxWindow.__AGY_USAGE_DASHBOARD_TEST_HOOK__;
 assert(hooks && typeof hooks.normalizeUsageData === 'function', 'test hooks must be exposed');
+
+function testLayoutScheduling() {
+  let observeChanges;
+  let time = 0;
+  const scans = [];
+  const timers = [];
+  const frames = [];
+  const host = { id: 'agy-usage-dashboard-host' };
+  const inside = { closest: (selector) => selector === '#' + host.id ? host : null };
+  const outside = { closest: () => null };
+  host.contains = (target) => target === inside || target === host;
+  vm.runInNewContext(widgetCode, {
+    window: { addEventListener() {}, requestAnimationFrame: cb => frames.push(cb) },
+    document: {
+      ...fakeDocument, readyState: 'complete', body: outside,
+      getElementById: id => id === host.id ? host : null,
+      querySelectorAll() { scans.push(time); return []; },
+    },
+    MutationObserver: class {
+      constructor(cb) { observeChanges = cb; }
+      observe() {}
+    },
+    Date: class extends Date { static now() { return time; } },
+    setTimeout: (cb, delay) => timers.push({ cb, due: time + delay }),
+    setInterval() {},
+  });
+  function frame(at) {
+    time = at;
+    for (const timer of timers.filter(t => t.due <= time)) {
+      timers.splice(timers.indexOf(timer), 1);
+      timer.cb();
+    }
+    for (const cb of frames.splice(0)) cb();
+  }
+  frame(0);
+  assert.deepStrictEqual(scans, [0], 'initial layout should run on the first frame');
+  observeChanges([{ target: inside }]);
+  assert(!frames.length && timers.every(t => t.due >= 300), 'dashboard mutations must not schedule layout');
+  observeChanges([{ target: inside }, { target: outside }]);
+  for (let t = 1; t < 180; t += 8) {
+    observeChanges([{ target: outside }]);
+    frame(t);
+  }
+  assert.deepStrictEqual(scans, [0], 'streaming mutations must be throttled');
+  frame(180);
+  assert.deepStrictEqual(scans, [0, 180], 'the final change must receive a layout check');
+}
+testLayoutScheduling();
 
 // 2. Test X-Codeium-UI-Token capture & formatters
 assert.strictEqual(hooks.mergeCapturedHeaders({ 'X-Codeium-UI-Token': 'ui-tok-123' }), true);
@@ -354,6 +402,24 @@ try {
     },
   });
   commitLoadHandler({}, 'https://127.0.0.1:54321/', false, true);
+  const changes = [];
+  const forwarded = Promise.resolve();
+  const tapWindow = {
+    fetch: () => forwarded,
+    __AGY_ON_CASCADE_CHANGE__: (cid) => changes.push(cid),
+  };
+  vm.runInNewContext(injectedScripts[0], { window: tapWindow });
+  const metadataUrl = '/exa.language_server_pb.LanguageServerService/GetCascadeTrajectoryGeneratorMetadata';
+  tapWindow.fetch(metadataUrl, { body: JSON.stringify({ cascadeId: 'active' }) });
+  const internal = tapWindow.fetch(metadataUrl, {
+    __agyInternal: true,
+    body: JSON.stringify({ cascadeId: 'history' }),
+  });
+  assert.strictEqual(internal, forwarded);
+  assert.deepStrictEqual(
+    { captured: tapWindow.__AGY_CAPTURED_CASCADE_ID__, changes },
+    { captured: 'active', changes: ['active'] }
+  );
   domReadyHandler();
   assert(
     injectedScripts.some((s) => s.includes('__AGY_USAGE_HISTORY_INIT__') && s.includes('__DASH_LOADED__')),
@@ -627,6 +693,65 @@ async function runAsyncRpcTests() {
   assert.strictEqual(hooks.state.prefs.customPos, null, 'default customPos must be null');
 }
 
+async function testSessionSwitchDuringRefresh(switchBeforeActiveResponse) {
+  const pending = new Map();
+  const win = {
+    __AGY_CAPTURED_CASCADE_ID__: 'A',
+    __APP_CONFIG__: { csrfToken: 'test-token' },
+    addEventListener: () => {},
+    requestAnimationFrame: () => 1,
+    async fetch(url, init) {
+      let body = {};
+      if (url.endsWith('/GetAllCascadeTrajectories')) {
+        body = { trajectorySummaries: { A: {}, history: {} } };
+      } else if (url.endsWith('/GetCascadeTrajectoryGeneratorMetadata')) {
+        const { cascadeId } = JSON.parse(init.body);
+        if (cascadeId === 'history' || (cascadeId === 'A' && switchBeforeActiveResponse)) {
+          await new Promise((resolve) => pending.set(cascadeId, resolve));
+        }
+        body = { generatorMetadata: [{
+          executionId: `exec-${cascadeId}`,
+          chatModel: { model: 'MODEL_TEST', usage: { inputTokens: '10', outputTokens: '1' } },
+        }] };
+      }
+      return { ok: true, json: async () => body };
+    },
+  };
+  vm.runInNewContext(widgetCode, {
+    window: win,
+    document: { ...fakeDocument, readyState: 'complete' },
+    setTimeout: () => 0,
+    setInterval: () => 0,
+  });
+  const { refreshAllUsage, state } = win.__AGY_USAGE_DASHBOARD_TEST_HOOK__;
+  const fullRefresh = refreshAllUsage(false);
+  await new Promise(setImmediate);
+  assert(pending.has(switchBeforeActiveResponse ? 'A' : 'history'));
+
+  win.__AGY_CAPTURED_CASCADE_ID__ = 'B';
+  win.__AGY_ON_CASCADE_CHANGE__('B');
+  await new Promise(setImmediate);
+  const activeExec = () => state.rawSources.activeGeneratorMetadata.generatorMetadata[0].executionId;
+  assert.strictEqual(activeExec(), 'exec-B');
+  if (switchBeforeActiveResponse) {
+    pending.get('A')();
+    await new Promise(setImmediate);
+  }
+  const duringHistory = activeExec();
+  pending.get('history')();
+  await fullRefresh;
+  const { events } = win.__AGY_DRAIN_USAGE_HISTORY__();
+  assert.deepStrictEqual({
+    duringHistory,
+    afterHistory: activeExec(),
+    eventKeys: Array.from(events, (ev) => `${ev.cascadeId}::${ev.executionId}`).sort(),
+  }, {
+    duringHistory: 'exec-B',
+    afterHistory: 'exec-B',
+    eventKeys: ['A::exec-A', 'B::exec-B', 'history::exec-history'],
+  });
+}
+
 let asyncTestsDone = false;
 process.on('exit', (code) => {
   if (code === 0 && !asyncTestsDone) {
@@ -636,6 +761,8 @@ process.on('exit', (code) => {
 });
 
 runAsyncRpcTests()
+  .then(() => testSessionSwitchDuringRefresh(false))
+  .then(() => testSessionSwitchDuringRefresh(true))
   .then(() => {
     asyncTestsDone = true;
     console.log('All usage-dashboard and pluginLoader tests passed!');

@@ -12,6 +12,7 @@ import importlib.util
 import io
 import json
 import os
+import re
 import sys
 import tempfile
 
@@ -79,7 +80,7 @@ def build_mock_asar(dst_path, version="2.35.2", extra_files=None, main_extra="")
 
 def main():
     workspace = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    host_path = os.path.join(workspace, "antigravity-zh-cn", "scripts", "plugin_host.py")
+    host_path = os.path.join(workspace, "core", "plugin_host.py")
     mod = load_plugin_host(host_path)
 
     with tempfile.TemporaryDirectory(prefix="agy_coexist_test_") as tmp:
@@ -129,10 +130,17 @@ def main():
         h2["files"]["dist"]["files"]["otherDevPlugin.js"] = {"size": len(fb2[("dist", "otherDevPlugin.js")]), "offset": "0"}
         fb2[("dist", "main.js")] = fb2[("dist", "main.js")] + b"\n// OTHER_DEV_HOOK\nrequire('./otherDevPlugin');\n"
         # 顺便把 loader 版本降成旧版 2.1.0，模拟我们发新版需要原地升级
-        fb2[("dist", "pluginLoader.js")] = fb2[("dist", "pluginLoader.js")].replace(b'"2.3.0"', b'"2.1.0"', 1)
+        loader_key = ("dist", "pluginLoader.js")
+        fb2[loader_key] = re.sub(
+            rb'^const PLUGIN_LOADER_VERSION\s*=\s*"[^"]+"',
+            b'const PLUGIN_LOADER_VERSION = "2.1.0"', fb2[loader_key], count=1, flags=re.MULTILINE,
+        )
         mod.write_asar(asar_path, h2, fb2)
 
-        assert mod.detect_asar_change_kind(asar_path, "upgrade") == "loader_upgrade"
+        assert mod.get_installed_loader_version(asar_path) == (2, 1, 0), "fixture must contain the old loader"
+        needs_upgrade, reason = mod.needs_loader_upgrade(asar_path)
+        assert (needs_upgrade, reason) == (True, "upgrade")
+        assert mod.detect_asar_change_kind(asar_path, reason) == "loader_upgrade"
         mod.cmd_install(stage_only=False, explicit_dir=res_dir, do_sync=False)
 
         # 验证：升级后，其他开发者的文件与 main.js 代码 100% 完好保留！
@@ -140,7 +148,7 @@ def main():
         assert ("dist", "otherDevPlugin.js") in fb_after, "third-party plugin file must be preserved after incremental upgrade"
         assert fb_after[("dist", "otherDevPlugin.js")] == b"exports.hello = 'from-other-dev';\n"
         assert b"OTHER_DEV_HOOK" in fb_after[("dist", "main.js")], "third-party main.js hook must be preserved"
-        assert mod.get_installed_loader_version(asar_path) >= (2, 3, 0), "loader must be upgraded"
+        assert mod.get_installed_loader_version(asar_path) == mod.get_local_loader_version(), "loader must be upgraded"
 
         # 3. 模拟同版本下被第三方工具整体改写 app.asar（导致我们的 loader 消失）
         hdr_ext, fb_ext = build_mock_asar(

@@ -1,5 +1,7 @@
 import os
+from pathlib import Path
 import sys
+from unittest.mock import patch
 import tempfile
 import unittest
 
@@ -51,6 +53,39 @@ class TestKbMcpApp(unittest.TestCase):
         self.assertTrue(os.path.isfile(os.path.join(sc_dir, "main.mjs")))
         self.assertTrue(os.path.isfile(os.path.join(sc_dir, "app.js")))
 
+    def test_trash_preserves_both_versions_after_name_collision(self):
+        vault = Path(kb_mcp.DEFAULT_VAULT_PATH)
+        note = vault / "note.md"
+        for body in ("first", "second"):
+            note.write_text(body, encoding="utf-8")
+            state = kb_mcp.tool_kb_app_delete_note({"rel_path": note.name})
+            self.assertEqual(state["totalCount"], 0)
+            self.assertFalse(note.exists())
+        self.assertCountEqual([p.read_text("utf-8") for p in (vault / ".trash").rglob("*.md")],
+                              ["first", "second"])
+
+    def test_bom_frontmatter_on_disk_and_in_write_payload(self):
+        note = Path(kb_mcp.DEFAULT_VAULT_PATH) / "filename.md"
+        markdown = "---\ntitle: Metadata\ntags: [example]\n---\n# Heading\n"
+        note.write_bytes(markdown.encode("utf-8-sig"))
+        read = kb_mcp.tool_kb_read({"note": note.name})
+        self.assertEqual(read["content"], markdown)
+        self.assertEqual(read["tags"], ["example"])
+        self.assertEqual(kb_mcp.tool_kb_app_get_state({})["notes"][0]["title"], "Metadata")
+        self.assertEqual(kb_mcp.parse_markdown_meta("\ufeff" + markdown)["title"], "Metadata")
+        self.assertEqual(kb_mcp.format_frontmatter_content("\ufeff" + markdown, title="Other"), markdown)
+
+    def test_scan_limit_keeps_mtime_order_across_directories(self):
+        vault = Path(kb_mcp.DEFAULT_VAULT_PATH)
+        (vault / "sub").mkdir()
+        for i, name in enumerate(("a.md", "b.md", "sub/c.md"), start=1):
+            path = vault / name
+            path.touch()
+            os.utime(path, (i, i))
+        with patch.object(kb_mcp, "MAX_SCAN_FILES", 2):
+            notes = kb_mcp.scan_vault_notes(vault)
+        self.assertEqual([n["rel_path"] for n in notes], ["b.md", "a.md"])
+
     def test_open_panel_and_crud_flow(self):
         saved = kb_mcp.handle_rpc_request(
             {
@@ -74,6 +109,7 @@ class TestKbMcpApp(unittest.TestCase):
         self.assertEqual(sc["totalCount"], 1)
         self.assertEqual(sc["initialNoteRef"], "hello.md")
         self.assertNotIn("content", sc["notes"][0])
+        self.assertEqual(sc["notes"][0]["bytes"], os.path.getsize(os.path.join(kb_mcp.DEFAULT_VAULT_PATH, "hello.md")))
 
         # Missing content must be rejected instead of overwriting with empty string
         bad_write = kb_mcp.handle_rpc_request(
@@ -96,6 +132,50 @@ class TestKbMcpApp(unittest.TestCase):
         )
         self.assertFalse(deleted["result"]["isError"])
         self.assertEqual(deleted["result"]["structuredContent"]["totalCount"], 0)
+
+    def test_kb_append_rejects_unregistered_ad_hoc_vault(self):
+        outside_dir = os.path.join(self.tmp.name, "outside")
+        os.makedirs(outside_dir, exist_ok=True)
+        outside_file = os.path.join(outside_dir, "AGENTS.md")
+        with open(outside_file, "w", encoding="utf-8") as f:
+            f.write("# Original\n")
+
+        res = kb_mcp.handle_rpc_request(
+            {
+                "jsonrpc": "2.0",
+                "id": 8,
+                "method": "tools/call",
+                "params": {
+                    "name": "kb_append",
+                    "arguments": {
+                        "vault": outside_dir,
+                        "note": "AGENTS.md",
+                        "content": "injected content",
+                    },
+                },
+            }
+        )
+        self.assertTrue(res["result"]["isError"], "kb_append must reject unregistered ad-hoc vault")
+        with open(outside_file, "r", encoding="utf-8") as f:
+            self.assertEqual(f.read(), "# Original\n")
+
+        res_new = kb_mcp.handle_rpc_request(
+            {
+                "jsonrpc": "2.0",
+                "id": 9,
+                "method": "tools/call",
+                "params": {
+                    "name": "kb_append",
+                    "arguments": {
+                        "vault": outside_dir,
+                        "note": "pwned.md",
+                        "content": "injected content",
+                    },
+                },
+            }
+        )
+        self.assertTrue(res_new["result"]["isError"], "kb_append must reject creating files in unregistered vault")
+        self.assertFalse(os.path.exists(os.path.join(outside_dir, "pwned.md")))
 
 
 if __name__ == "__main__":

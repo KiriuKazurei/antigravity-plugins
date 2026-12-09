@@ -727,6 +727,7 @@ def build_snapshot(cascade_id=None, prefs=None):
     classified = [c for c in (classify_step(s, i) for i, s in enumerate(raw_steps)) if c]
 
     categories = {
+        "system_overhead": 0,
         "user": 0,
         "assistant": 0,
         "file_read": 0,
@@ -760,10 +761,8 @@ def build_snapshot(cascade_id=None, prefs=None):
         scale = gen_stats["latestContextTokens"] / step_est_total
         for k in list(categories.keys()):
             categories[k] = int(round(categories[k] * scale))
-        system_overhead = 0
     else:
-        system_overhead = max(0, latest_ctx - step_est_total) if latest_ctx > 0 else 0
-    categories["system_overhead"] = system_overhead
+        categories["system_overhead"] += latest_ctx - step_est_total
 
     total_for_share = max(1, step_est_total or latest_ctx)
     heavy_hitters = sorted(classified, key=lambda x: x["estTokens"], reverse=True)[:25]

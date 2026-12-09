@@ -6,10 +6,12 @@ memory_mcp（JSON-RPC 2.0 协议与全部工具）以及 3 个生命周期 Hook 
 
 import json
 import os
+import sqlite3
 import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 PLUGIN_DIR = os.path.dirname(SCRIPT_DIR)
@@ -82,6 +84,88 @@ class TestAntigravityMemory(unittest.TestCase):
         os.utime(lt["file_path"], (os.path.getatime(lt["file_path"]) + 5, os.path.getmtime(lt["file_path"]) + 5))
         hits_sync = store.search_memories("manual_edit_marker_9981", min_score=0.1)
         self.assertTrue(any(m["id"] == lt["id"] for m in hits_sync))
+
+    def test_bm25_boost_weights_title_above_body(self):
+        store = memory_core.MemoryStore()
+        title_id = store.add_memory("quartz", "pebble")["memory"]["id"]
+        body_id = store.add_memory("pebble", "quartz")["memory"]["id"]
+        # Keep the term rare enough for its contribution to survive score rounding.
+        for i in range(4):
+            store.add_memory(f"filler {i}", "stone")
+
+        def scores():
+            return {r["id"]: r["score"] for r in store.search_memories("quartz")}
+
+        ranked = scores()
+        with patch.object(memory_core, "build_fts_match_expr", return_value='"unfinished'):
+            fallback = scores()
+        title_boost = ranked[title_id] - fallback[title_id]
+        body_boost = ranked[body_id] - fallback[body_id]
+        self.assertGreater(body_boost, 0)
+        self.assertGreater(title_boost, body_boost)
+
+        with store._connect() as conn:
+            conn.execute("DROP TABLE memories_fts")
+        with self.assertRaisesRegex(sqlite3.OperationalError, "memories_fts"):
+            scores()
+
+    def test_sync_index_keeps_renamed_memory(self):
+        store = memory_core.MemoryStore()
+        rec = store.add_memory("quartz", "pebble")["memory"]
+        store.record_hits([rec["id"]])
+        renamed = os.path.join(os.path.dirname(rec["file_path"]), "renamed.md")
+        os.rename(rec["file_path"], renamed)
+        store.sync_index()
+        # Inspect this sync directly. get_memory() would run a second sync.
+        with store._connect() as conn:
+            row = conn.execute("SELECT file_path, hit_count FROM memories WHERE id = ?", (rec["id"],)).fetchone()
+            self.assertIsNotNone(row)
+            self.assertEqual(tuple(row), (renamed, 1))
+            self.assertEqual(conn.execute(
+                "SELECT id FROM memories_fts WHERE memories_fts MATCH 'quartz'"
+            ).fetchone()[0], rec["id"])
+
+    def test_vector_only_match_outside_fts_candidates(self):
+        store = memory_core.MemoryStore()
+        store.cfg["embedding"].update(enabled=True, model="test-model")
+        with patch.object(memory_core, "fetch_embedding", return_value=[1.0, 0.0]):
+            semantic = store.add_memory("automobile", "sedan")["memory"]["id"]
+            store.add_memory("engine", "motor", status="candidate")
+            store.add_memory("wheels", "tires", workspace="private")
+        with patch.object(memory_core, "fetch_embedding", return_value=[0.0, 1.0]):
+            lexical = store.add_memory("vehicle", "manual")["memory"]["id"]
+        with patch.object(memory_core, "fetch_embedding", return_value=[1.0, 0.0]):
+            hits = store.search_memories("vehicle", workspace="public")
+        self.assertEqual({r["id"] for r in hits}, {lexical, semantic})
+
+    def test_non_rp_add_and_update_clear_profile(self):
+        store = memory_core.MemoryStore()
+        note = store.add_memory("Habit", "Body", rp_profile="game")["memory"]
+        with self.subTest(action="add"):
+            self.assertEqual(store.get_memory(note["id"])["rp_profile"], "")
+        store.update_memory(note["id"], rp_profile="another")
+        with self.subTest(action="update"):
+            self.assertEqual(store.get_memory(note["id"])["rp_profile"], "")
+        store.update_memory(note["id"], kind="rp", rp_profile="game")
+        store.update_memory(note["id"], kind="mistake", scope="global")
+        with self.subTest(action="change kind"):
+            self.assertEqual(store.get_memory(note["id"])["rp_profile"], "")
+
+    def test_zero_cooldown_allows_recall_on_consecutive_turns(self):
+        store = memory_core.MemoryStore()
+        store.cfg["recall"]["cooldownTurns"] = 0
+        note = store.add_memory("Electron Sidecar", "Inspect panel settings")["memory"]
+        for query in ("Electron Sidecar", "Inspect Electron Sidecar"):
+            recalled = store.recall_for_turn("consecutive", query)
+            self.assertIn(note["id"], [item["id"] for item in recalled["items"]])
+
+    def test_zero_min_score_allows_low_scoring_match(self):
+        store = memory_core.MemoryStore()
+        store.cfg["recall"]["minScore"] = 0.0
+        note = store.add_memory("Build settings", "Inspect alpha beta")["memory"]
+        items = store.recall_for_turn("threshold", "alpha beta gamma delta epsilon")["items"]
+        self.assertEqual([item["id"] for item in items], [note["id"]])
+        self.assertLess(items[0]["score"], 0.45)
 
     def test_rp_profile_isolation(self):
         store = memory_core.MemoryStore()

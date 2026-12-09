@@ -1,6 +1,5 @@
 """
-同步并安装 antigravity-snippets 插件至 ~/.gemini/config/plugins/，
-并调用自包含的 plugin_host.py 完成 Antigravity 宿主加载器接入、状态检查或还原。
+将零补丁 antigravity-snippets 插件同步至 ~/.gemini/config/plugins/。
 """
 
 import os
@@ -14,9 +13,6 @@ PLUGIN_NAME = "antigravity-snippets"
 
 
 def sync_snippets_plugin():
-    app_html = os.path.join(PLUGIN_DIR, "app", "dist", "app.html")
-    if not os.path.isfile(app_html):
-        raise FileNotFoundError(f"缺少 MCP App 产物 {app_html}，请先执行 node tools/mcp-app-build/build.mjs")
     dst_dir = os.path.join(PLUGINS_ROOT, PLUGIN_NAME)
     if os.path.abspath(PLUGIN_DIR) == os.path.abspath(dst_dir):
         return dst_dir
@@ -37,39 +33,18 @@ def sync_snippets_plugin():
     return dst_dir
 
 
-def load_plugin_host():
-    if SCRIPT_DIR not in sys.path:
-        sys.path.insert(0, SCRIPT_DIR)
-    import plugin_host  # noqa: E402
-
-    return plugin_host
-
-
 def main():
     args = sys.argv[1:]
-    explicit = None
     if "--resources-dir" in args:
         idx = args.index("--resources-dir")
         if idx + 1 < len(args):
-            explicit = args[idx + 1]
             args = args[:idx] + args[idx + 2 :]
     cmd = args[0] if args else "install"
 
-    if cmd == "sync":
+    if cmd in ("install", "sync"):
         sync_snippets_plugin()
-        return
-
-    plugin_host = load_plugin_host()
-    if cmd == "status":
-        plugin_host.cmd_status(explicit)
-    elif cmd == "stage":
-        sync_snippets_plugin()
-        plugin_host.cmd_install(stage_only=True, explicit_dir=explicit, do_sync=False)
-    elif cmd == "install":
-        sync_snippets_plugin()
-        plugin_host.cmd_install(stage_only=False, explicit_dir=explicit, do_sync=False)
-    elif cmd == "restore":
-        plugin_host.cmd_restore(explicit)
+    elif cmd in ("status", "stage", "restore"):
+        print("宿主状态检查与维护请使用仓库中的 scripts/manage_plugins.py。")
     else:
         print(f"未知参数: {cmd} (支持: sync, stage, install, status, restore)")
         sys.exit(1)
