@@ -404,8 +404,13 @@ try {
   commitLoadHandler({}, 'https://127.0.0.1:54321/', false, true);
   const changes = [];
   const forwarded = Promise.resolve();
+  function FakeWebSocket(url) {
+    this.url = url;
+  }
+  FakeWebSocket.prototype.send = function () {};
   const tapWindow = {
     fetch: () => forwarded,
+    WebSocket: FakeWebSocket,
     __AGY_ON_CASCADE_CHANGE__: (cid) => changes.push(cid),
   };
   vm.runInNewContext(injectedScripts[0], { window: tapWindow });
@@ -419,6 +424,51 @@ try {
   assert.deepStrictEqual(
     { captured: tapWindow.__AGY_CAPTURED_CASCADE_ID__, changes },
     { captured: 'active', changes: ['active'] }
+  );
+
+  // Verify WebSocket JSON envelope parsing in EARLY_RPC_TAP_CODE (v2.41+ connect-websocket):
+  // must extract payload.conversationId / payload.cascadeId, NEVER streamId or subscriberId.
+  const ws = new tapWindow.WebSocket('ws://127.0.0.1:1793/connect-websocket');
+  const streamUuid = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+  const convUuid = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+  const subUuid = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc';
+  const msgStreamUuid = 'dddddddd-dddd-4ddd-8ddd-dddddddddddd';
+  const msgCascadeUuid = 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee';
+  ws.send(JSON.stringify({
+    streamId: streamUuid,
+    type: 'start',
+    procedure: '/exa.language_server_pb.LanguageServerService/StreamAgentStateUpdates',
+    stream: true,
+    headers: { 'x-codeium-csrf-token': ['ws-csrf-from-envelope'] },
+    payload: { conversationId: convUuid, subscriberId: subUuid },
+  }));
+  assert.strictEqual(
+    tapWindow.__AGY_CAPTURED_CASCADE_ID__,
+    convUuid,
+    'EARLY_RPC_TAP_CODE must extract StreamAgentStateUpdates payload.conversationId, not streamId'
+  );
+  assert.strictEqual(
+    tapWindow.__AGY_CAPTURED_LS_HEADERS__['x-codeium-csrf-token'],
+    'ws-csrf-from-envelope',
+    'EARLY_RPC_TAP_CODE must capture array-valued CSRF header from WS envelope'
+  );
+  ws.send(JSON.stringify({
+    streamId: msgStreamUuid,
+    type: 'start',
+    procedure: '/exa.language_server_pb.LanguageServerService/SendUserCascadeMessage',
+    stream: false,
+    payload: { cascadeId: msgCascadeUuid },
+  }));
+  assert.strictEqual(
+    tapWindow.__AGY_CAPTURED_CASCADE_ID__,
+    msgCascadeUuid,
+    'EARLY_RPC_TAP_CODE must extract SendUserCascadeMessage payload.cascadeId, not streamId'
+  );
+  ws.send(JSON.stringify({ streamId: 'ffffffff-ffff-4fff-8fff-ffffffffffff', type: 'cancel' }));
+  assert.strictEqual(
+    tapWindow.__AGY_CAPTURED_CASCADE_ID__,
+    msgCascadeUuid,
+    'WS cancel frame must not overwrite captured cascadeId with streamId'
   );
   domReadyHandler();
   assert(
@@ -675,7 +725,7 @@ async function runAsyncRpcTests() {
   assert.strictEqual(sawFreshCsrf, true, 'must retry with refreshed CSRF token from HTML');
   assert.deepStrictEqual(quotaRetryResp, { response: { groups: [{ groupId: 'g1' }] } });
 
-  // 12. Test WebSocket frame cascadeId extraction for StreamCascadeReactiveUpdates
+  // 12. Test WebSocket frame cascadeId extraction (legacy binary + v2.41+ JSON envelope)
   const wsBytes = new Uint8Array(
     Buffer.from('\x00\x00\x00/exa.language_server_pb.LanguageServerService/StreamCascadeReactiveUpdates\x12$33333333-3333-4333-8333-333333333333')
   );
@@ -684,6 +734,137 @@ async function runAsyncRpcTests() {
     '33333333-3333-4333-8333-333333333333',
     'must extract cascadeId from StreamCascadeReactiveUpdates WebSocket frame'
   );
+
+  const wsJsonAgentState = JSON.stringify({
+    streamId: '11111111-1111-4111-8111-111111111111',
+    type: 'start',
+    procedure: '/exa.language_server_pb.LanguageServerService/StreamAgentStateUpdates',
+    stream: true,
+    headers: { 'x-codeium-csrf-token': ['tok-arr'] },
+    payload: {
+      conversationId: '44444444-4444-4444-8444-444444444444',
+      subscriberId: '55555555-5555-4555-8555-555555555555',
+    },
+  });
+  assert.strictEqual(
+    hooks.extractCascadeIdFromWsFrame(wsJsonAgentState),
+    '44444444-4444-4444-8444-444444444444',
+    'must extract conversationId from JSON StreamAgentStateUpdates WS frame instead of streamId'
+  );
+  const wsJsonSendMsg = JSON.stringify({
+    streamId: '66666666-6666-4666-8666-666666666666',
+    type: 'start',
+    procedure: '/exa.language_server_pb.LanguageServerService/SendUserCascadeMessage',
+    stream: false,
+    payload: { cascadeId: '77777777-7777-4777-8777-777777777777' },
+  });
+  assert.strictEqual(
+    hooks.extractCascadeIdFromWsFrame(wsJsonSendMsg),
+    '77777777-7777-4777-8777-777777777777',
+    'must extract cascadeId from JSON SendUserCascadeMessage WS frame instead of streamId'
+  );
+  assert.strictEqual(
+    hooks.extractCascadeIdFromWsFrame(JSON.stringify({
+      streamId: '88888888-8888-4888-8888-888888888888',
+      type: 'start',
+      procedure: '/exa.language_server_pb.LanguageServerService/GetAllCascadeTrajectories',
+      stream: false,
+      payload: {},
+    })),
+    '',
+    'non-cascade WS frame must return empty string and never leak streamId'
+  );
+  assert.strictEqual(
+    hooks.extractCascadeIdFromWsFrame(JSON.stringify({
+      streamId: '99999999-9999-4999-8999-999999999999',
+      type: 'cancel',
+    })),
+    '',
+    'cancel WS frame must return empty string'
+  );
+
+  // 12b. Test URL-first priority, split-view ?focused=<uuid>, and bogus streamId immunity
+  assert.strictEqual(
+    hooks.extractCascadeIdFromLocation({
+      pathname: '/c/11111111-1111-4111-8111-111111111111+22222222-2222-4222-8222-222222222222',
+      search: '?focused=22222222-2222-4222-8222-222222222222',
+    }),
+    '22222222-2222-4222-8222-222222222222',
+    'split-view URL must prefer ?focused=<uuid>'
+  );
+  sandboxWindow.location = {
+    pathname: '/c/44444444-4444-4444-8444-444444444444',
+    search: '',
+  };
+  sandboxWindow.__AGY_CAPTURED_CASCADE_ID__ = '11111111-1111-4111-8111-111111111111';
+  assert.strictEqual(
+    hooks.pickActiveCascadeId(),
+    '44444444-4444-4444-8444-444444444444',
+    'URL /c/<uuid> must take priority over polluted __AGY_CAPTURED_CASCADE_ID__'
+  );
+
+  // 12c. Test fallback recovery when pre-boot polluted streamId is set on root URL (/)
+  const bogusId = 'deadbeef-dead-4ead-8ead-deadbeef0000';
+  const realId = 'cafebabe-cafe-4afe-8afe-cafebabe0000';
+  const recoveryWin = {
+    __AGY_CAPTURED_CASCADE_ID__: bogusId,
+    __APP_CONFIG__: { csrfToken: 'rec-token' },
+    location: { pathname: '/', search: '' },
+    addEventListener: () => {},
+    requestAnimationFrame: () => 1,
+    async fetch(url, init) {
+      if (url.endsWith('/GetUserStatus')) {
+        return { ok: true, json: async () => ({ userStatus: { pro: true, planInfo: { planName: 'Pro' } } }) };
+      }
+      if (url.endsWith('/RetrieveUserQuotaSummary')) {
+        return { ok: true, json: async () => ({ response: { groups: [] } }) };
+      }
+      if (url.endsWith('/GetAllCascadeTrajectories')) {
+        return {
+          ok: true,
+          json: async () => ({
+            trajectorySummaries: {
+              [realId]: { lastModifiedTime: '2026-12-16T18:30:00Z', status: 'CASCADE_RUN_STATUS_RUNNING' },
+            },
+          }),
+        };
+      }
+      if (url.endsWith('/GetCascadeTrajectoryGeneratorMetadata')) {
+        const { cascadeId } = JSON.parse(init.body || '{}');
+        if (cascadeId === bogusId) {
+          return { ok: false, status: 404, text: async () => 'not found' };
+        }
+        return {
+          ok: true,
+          json: async () => ({
+            generatorMetadata: [
+              {
+                executionId: 'exec-real',
+                chatModel: {
+                  model: 'MODEL_PLACEHOLDER_M532',
+                  streamingDuration: '2s',
+                  usage: { inputTokens: '5000', outputTokens: '400' },
+                },
+              },
+            ],
+          }),
+        };
+      }
+      return { ok: true, json: async () => ({}) };
+    },
+  };
+  vm.runInNewContext(widgetCode, {
+    window: recoveryWin,
+    document: { ...fakeDocument, readyState: 'complete' },
+    setTimeout: () => 0,
+    setInterval: () => 0,
+  });
+  const recHooks = recoveryWin.__AGY_USAGE_DASHBOARD_TEST_HOOK__;
+  await recHooks.refreshAllUsage(false);
+  assert.strictEqual(recHooks.state.normalized.sessionMetrics.cascadeId, realId, 'must recover from bogus streamId to real trajectory');
+  assert.strictEqual(recHooks.state.normalized.sessionMetrics.turnTokens, 5400, 'must populate turnTokens after recovery');
+  assert.strictEqual(recHooks.state.normalized.sessionMetrics.tps, 200, 'must populate tps after recovery');
+  assert.strictEqual(recHooks.state.normalized.sessionMetrics.sessionTokens, 5400, 'must populate sessionTokens after recovery');
 
   // 13. Test clampPosition for draggable top handle (bottom-anchored)
   assert.strictEqual(typeof hooks.clampPosition, 'function', 'clampPosition must be exposed');

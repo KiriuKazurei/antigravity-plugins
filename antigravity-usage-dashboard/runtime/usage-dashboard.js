@@ -1105,7 +1105,9 @@
         lower === 'authorization' ||
         lower === 'x-requested-with'
       ) {
-        const strVal = String(v);
+        const rawVal = Array.isArray(v) ? v[0] : v;
+        if (rawVal === undefined || rawVal === null) continue;
+        const strVal = String(rawVal);
         if (strVal && state.capturedHeaders[lower] !== strVal) {
           state.capturedHeaders[lower] = strVal;
           changed = true;
@@ -1254,7 +1256,10 @@
     if (window.__AGY_CAPTURED_LS_HEADERS__) {
       mergeCapturedHeaders(window.__AGY_CAPTURED_LS_HEADERS__);
     }
-    if (window.__AGY_CAPTURED_CASCADE_ID__) {
+    const urlCid = extractCascadeIdFromLocation(window.location);
+    if (urlCid) {
+      state.activeCascadeId = urlCid;
+    } else if (window.__AGY_CAPTURED_CASCADE_ID__ && !knownStreamIds.has(window.__AGY_CAPTURED_CASCADE_ID__)) {
       state.activeCascadeId = window.__AGY_CAPTURED_CASCADE_ID__;
     }
     if (window.__AGY_CAPTURED_LS_CACHE__) {
@@ -1270,10 +1275,15 @@
       }
     };
     window.__AGY_ON_CASCADE_CHANGE__ = (cid) => {
-      if (cid && cid !== state.activeCascadeId) {
+      if (!cid || knownStreamIds.has(cid)) return;
+      const currentUrlCid = extractCascadeIdFromLocation(window.location);
+      if (currentUrlCid && cid !== currentUrlCid) {
+        return;
+      }
+      if (cid !== state.activeCascadeId) {
         state.activeCascadeId = cid;
         refreshSessionMetricsOnly();
-      } else if (cid) {
+      } else {
         setTimeout(() => refreshSessionMetricsOnly(), 600);
       }
     };
@@ -1283,8 +1293,49 @@
   }
 
   const WS_CASCADE_PATTERN =
-    /GetCascadeTrajectorySteps|GetCascadeTrajectoryGeneratorMetadata|GetCascadeTrajectoryExecutorMetadatas|GetCascadeTrajectory|GetTrajectoryTurns|SendUserCascadeMessage|StreamCascadeReactiveUpdates|StreamUserTrajectoryReactiveUpdates/;
+    /StreamAgentStateUpdates|RequestAgentStatePageUpdate|GetConversationMetadata|StartCascade|GetCascadeTrajectorySteps|GetCascadeTrajectoryGeneratorMetadata|GetCascadeTrajectoryExecutorMetadatas|GetCascadeTrajectory|GetTrajectoryTurns|SendUserCascadeMessage|StreamCascadeReactiveUpdates|StreamUserTrajectoryReactiveUpdates/;
   const UUID_RE = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i;
+  const KEYED_CASCADE_ID_RE =
+    /"(?:cascadeId|conversationId|trajectoryId)"\s*:\s*"([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})"/i;
+  const STREAM_ID_FIELD_RE =
+    /"streamId"\s*:\s*"([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})"/i;
+  const knownStreamIds = new Set();
+
+  function rememberStreamId(id) {
+    if (!id || typeof id !== 'string') return;
+    if (knownStreamIds.size >= 200) {
+      const oldest = knownStreamIds.values().next().value;
+      if (oldest !== undefined) knownStreamIds.delete(oldest);
+    }
+    knownStreamIds.add(id);
+  }
+
+  function extractCascadeIdFromLocation(loc) {
+    try {
+      const target = loc || window.location;
+      if (!target) return '';
+      const pathname = String(target.pathname || '');
+      const search = String(target.search || '');
+      if (search) {
+        const focusedMatch = search.match(
+          /(?:^|[?&])(?:focused|cascadeId|conversationId)=([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?:&|$)/i
+        );
+        if (focusedMatch && focusedMatch[1]) {
+          return focusedMatch[1];
+        }
+      }
+      const pathMatch = pathname.match(
+        /\/c\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/i
+      );
+      if (pathMatch && pathMatch[1]) {
+        return pathMatch[1];
+      }
+      const fallback = `${pathname}${search}`.match(UUID_RE);
+      return fallback ? fallback[0] : '';
+    } catch (_) {
+      return '';
+    }
+  }
 
   function toAsciiPreview(data, maxLen) {
     if (!data) return '';
@@ -1308,40 +1359,121 @@
     }
   }
 
-  function extractCascadeIdFromWsData(data) {
+  function parseWsFrameInfo(data) {
+    const emptyInfo = { method: '', cascadeId: '', streamId: '', headers: null };
+    if (!data) return emptyInfo;
+    if (typeof data === 'string') {
+      const trimmed = data.trim();
+      if (trimmed.charAt(0) === '{') {
+        try {
+          const obj = JSON.parse(trimmed);
+          if (obj && typeof obj === 'object') {
+            const streamId = typeof obj.streamId === 'string' ? obj.streamId : '';
+            const proc = typeof obj.procedure === 'string' ? obj.procedure : '';
+            const idx = proc.indexOf(LS_SERVICE_PREFIX);
+            const method = idx !== -1 ? proc.slice(idx + LS_SERVICE_PREFIX.length).split('?')[0] : '';
+            const headers = obj.headers && typeof obj.headers === 'object' ? obj.headers : null;
+            if (obj.procedure !== undefined || obj.streamId !== undefined || obj.type !== undefined) {
+              const isStart = !obj.type || obj.type === 'start';
+              const payload = obj.payload && typeof obj.payload === 'object' ? obj.payload : null;
+              const cid =
+                isStart && method && WS_CASCADE_PATTERN.test(method) && payload
+                  ? String(payload.cascadeId || payload.conversationId || payload.trajectoryId || '')
+                  : '';
+              return { method, cascadeId: cid, streamId, headers };
+            }
+            const cid = String(obj.cascadeId || obj.conversationId || obj.trajectoryId || '');
+            return { method: '', cascadeId: cid, streamId: '', headers };
+          }
+        } catch (_) {
+          const mMethod = trimmed.match(WS_CASCADE_PATTERN);
+          const mStream = trimmed.match(STREAM_ID_FIELD_RE);
+          const mCid = mMethod ? trimmed.match(KEYED_CASCADE_ID_RE) : null;
+          return {
+            method: mMethod ? mMethod[0] : '',
+            cascadeId: mCid ? mCid[1] : '',
+            streamId: mStream ? mStream[1] : '',
+            headers: null,
+          };
+        }
+        return emptyInfo;
+      }
+    }
     const txt = toAsciiPreview(data, 768);
-    if (!txt || !WS_CASCADE_PATTERN.test(txt)) return '';
-    const m = txt.match(UUID_RE);
-    return m ? m[0] : '';
+    if (!txt) return emptyInfo;
+    if (txt.trim().charAt(0) === '{') {
+      const mMethod = txt.match(WS_CASCADE_PATTERN);
+      const mStream = txt.match(STREAM_ID_FIELD_RE);
+      const mCid = mMethod ? txt.match(KEYED_CASCADE_ID_RE) : null;
+      return {
+        method: mMethod ? mMethod[0] : '',
+        cascadeId: mCid ? mCid[1] : '',
+        streamId: mStream ? mStream[1] : '',
+        headers: null,
+      };
+    }
+    const mm = txt.match(WS_CASCADE_PATTERN);
+    if (!mm) return emptyInfo;
+    const afterMethod = txt.slice(mm.index + mm[0].length);
+    const m = afterMethod.match(UUID_RE);
+    return { method: mm[0], cascadeId: m ? m[0] : '', streamId: '', headers: null };
+  }
+
+  function extractCascadeIdFromWsData(data) {
+    return parseWsFrameInfo(data).cascadeId;
   }
 
   function installWebSocketCascadeHook() {
-    if (window.__AGY_WS_RPC_TAP__ || typeof window.WebSocket !== 'function' || !window.WebSocket.prototype) {
+    if (window.__AGY_USAGE_WS_HOOKED__ || typeof window.WebSocket !== 'function' || !window.WebSocket.prototype) {
       return;
     }
     const origSend = window.WebSocket.prototype.send;
     if (typeof origSend !== 'function') return;
+    window.__AGY_USAGE_WS_HOOKED__ = true;
     window.__AGY_WS_RPC_TAP__ = true;
     window.WebSocket.prototype.send = function (data) {
+      let info = null;
+      const prevCapturedCid = window.__AGY_CAPTURED_CASCADE_ID__;
       try {
         const url = typeof this.url === 'string' ? this.url : '';
         if (!url || url.includes('connect-websocket')) {
-          const cid = extractCascadeIdFromWsData(data);
-          if (cid) {
-            const changed = cid !== state.activeCascadeId;
-            if (window.__AGY_CAPTURED_CASCADE_ID__ !== cid) {
-              window.__AGY_CAPTURED_CASCADE_ID__ = cid;
+          info = parseWsFrameInfo(data);
+          if (info.streamId) {
+            rememberStreamId(info.streamId);
+          }
+          if (info.headers) {
+            const changedHdr = mergeCapturedHeaders(info.headers);
+            if (changedHdr && (!state.lastUpdatedAt || state.waitingAuth || state.error)) {
+              setTimeout(() => refreshAllUsage(false), 60);
             }
-            if (changed) {
-              state.activeCascadeId = cid;
-              setTimeout(() => refreshSessionMetricsOnly(), 80);
-            } else if (/SendUserCascadeMessage/.test(toAsciiPreview(data, 256))) {
-              setTimeout(() => refreshSessionMetricsOnly(), 600);
+          }
+          const cid = info.cascadeId;
+          if (cid && !knownStreamIds.has(cid)) {
+            const urlCid = extractCascadeIdFromLocation(window.location);
+            if (!urlCid || cid === urlCid) {
+              const changed = cid !== state.activeCascadeId;
+              if (window.__AGY_CAPTURED_CASCADE_ID__ !== cid) {
+                window.__AGY_CAPTURED_CASCADE_ID__ = cid;
+              }
+              if (changed) {
+                state.activeCascadeId = cid;
+                setTimeout(() => refreshSessionMetricsOnly(), 80);
+              } else if (info.method === 'SendUserCascadeMessage') {
+                setTimeout(() => refreshSessionMetricsOnly(), 600);
+              }
             }
           }
         }
       } catch (_) {}
-      return origSend.apply(this, arguments);
+      const ret = origSend.apply(this, arguments);
+      try {
+        // 防御旧版 app.asar 的 EARLY_RPC_TAP_CODE 在 origSend 内误把 streamId 写入全局捕获槽
+        if (info && info.streamId && window.__AGY_CAPTURED_CASCADE_ID__ === info.streamId) {
+          window.__AGY_CAPTURED_CASCADE_ID__ =
+            info.cascadeId || (prevCapturedCid && !knownStreamIds.has(prevCapturedCid) ? prevCapturedCid : '');
+        }
+      } catch (_) {}
+      return ret;
     };
   }
 
@@ -1513,34 +1645,27 @@
   let lastUrlCascadeId = '';
 
   function pickActiveCascadeId() {
-    const tapCid = window.__AGY_CAPTURED_CASCADE_ID__ ? String(window.__AGY_CAPTURED_CASCADE_ID__) : '';
+    const urlCid = extractCascadeIdFromLocation(window.location);
+    if (urlCid) {
+      lastUrlCascadeId = urlCid;
+      state.activeCascadeId = urlCid;
+      return urlCid;
+    }
+
+    const rawTapCid = window.__AGY_CAPTURED_CASCADE_ID__ ? String(window.__AGY_CAPTURED_CASCADE_ID__) : '';
+    const tapCid = rawTapCid && !knownStreamIds.has(rawTapCid) ? rawTapCid : '';
     if (tapCid && tapCid !== lastTapCascadeId) {
       lastTapCascadeId = tapCid;
       state.activeCascadeId = tapCid;
       return tapCid;
     }
 
-    let urlCid = '';
-    try {
-      const urlPart = `${window.location.pathname || ''}${window.location.search || ''}`;
-      const m = urlPart.match(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i);
-      if (m) urlCid = m[0];
-    } catch (_) {}
-
-    if (urlCid && urlCid !== lastUrlCascadeId) {
-      lastUrlCascadeId = urlCid;
-      state.activeCascadeId = urlCid;
-      return urlCid;
+    if (state.activeCascadeId && !knownStreamIds.has(state.activeCascadeId)) {
+      return state.activeCascadeId;
     }
-
-    if (state.activeCascadeId) return state.activeCascadeId;
     if (tapCid) {
       state.activeCascadeId = tapCid;
       return tapCid;
-    }
-    if (urlCid) {
-      state.activeCascadeId = urlCid;
-      return urlCid;
     }
 
     const summaries =
@@ -1630,7 +1755,7 @@
       }
     } catch (_) {}
 
-    const activeCid = pickActiveCascadeId();
+    let activeCid = pickActiveCascadeId();
     if (state.rawSources.activeCascadeId !== activeCid) {
       state.rawSources.activeGeneratorMetadata = null;
     }
@@ -1643,15 +1768,47 @@
 
     let activeMetaSnapshot = state.rawSources.activeGeneratorMetadata;
     if (activeCid) {
+      let fetchFailed = false;
+      let fetchedList = null;
       try {
         const info = summaries[activeCid];
         const stamp = info ? `${info.stepCount || 0}:${info.lastModifiedTime || ''}` : '';
-        const list = await fetchGeneratorMetadataCached(activeCid, stamp, true);
-        activeMetaSnapshot = { generatorMetadata: list };
+        fetchedList = await fetchGeneratorMetadataCached(activeCid, stamp, true);
+        activeMetaSnapshot = { generatorMetadata: fetchedList };
         if (isCurrentSession()) {
           state.rawSources.activeGeneratorMetadata = activeMetaSnapshot;
         }
-      } catch (_) {}
+      } catch (_) {
+        fetchFailed = true;
+      }
+
+      const urlCid = extractCascadeIdFromLocation(window.location);
+      const unknownToSummaries =
+        Object.keys(summaries).length > 0 && !Object.prototype.hasOwnProperty.call(summaries, activeCid);
+      if (
+        (fetchFailed || (Array.isArray(fetchedList) && fetchedList.length === 0)) &&
+        activeCid !== urlCid &&
+        unknownToSummaries &&
+        isCurrentSession()
+      ) {
+        rememberStreamId(activeCid);
+        if (state.activeCascadeId === activeCid) state.activeCascadeId = '';
+        if (window.__AGY_CAPTURED_CASCADE_ID__ === activeCid) window.__AGY_CAPTURED_CASCADE_ID__ = '';
+        const fallbackCid = pickActiveCascadeId();
+        if (fallbackCid && fallbackCid !== activeCid) {
+          activeCid = fallbackCid;
+          state.rawSources.activeCascadeId = activeCid;
+          try {
+            const fInfo = summaries[activeCid];
+            const fStamp = fInfo ? `${fInfo.stepCount || 0}:${fInfo.lastModifiedTime || ''}` : '';
+            const fList = await fetchGeneratorMetadataCached(activeCid, fStamp, true);
+            activeMetaSnapshot = { generatorMetadata: fList };
+            if (isCurrentSession()) {
+              state.rawSources.activeGeneratorMetadata = activeMetaSnapshot;
+            }
+          } catch (_) {}
+        }
+      }
     }
 
     const otherLists = [];
@@ -3380,6 +3537,8 @@
     resolveHubAuthHeaders,
     hasAuthTokenCaptured,
     extractCascadeIdFromWsFrame: extractCascadeIdFromWsData,
+    extractCascadeIdFromLocation,
+    parseWsFrameInfo,
     callLsRpc,
     refreshAllUsage,
     pickActiveCascadeId,
