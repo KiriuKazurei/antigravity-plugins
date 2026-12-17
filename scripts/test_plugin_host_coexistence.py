@@ -100,6 +100,7 @@ def main():
         mod.LEGACY_GLOBAL_HEAL_PREF_PATH = os.path.join(plugins_root, ".agy-host-heal.json")
         mod.GLOBAL_EXIT_WATCHER_LOCK = os.path.join(plugins_root, ".kiriu.agy-exit-watcher.lock")
         mod.GLOBAL_NOTICE_LOCK = os.path.join(plugins_root, ".kiriu.agy-notice.lock")
+        mod.GLOBAL_STAGE_LOCK = os.path.join(plugins_root, ".kiriu.agy-stage.lock")
 
         asar_path = os.path.join(res_dir, "app.asar")
         third_party_bak = os.path.join(res_dir, "app.asar.bak")
@@ -200,6 +201,28 @@ def main():
         assert mod.get_asar_version(asar_path) == "2.36.0"
         with open(third_party_bak, "rb") as f:
             assert f.read() == b"THIRD_PARTY_ORIGINAL_BACKUP_DO_NOT_TOUCH"
+
+        # 6. 验证多插件版本不一致时的「全局最高版本选举」与防二次重启提醒
+        newer_plugin_scripts = os.path.join(plugins_root, "plugin-newer", "scripts")
+        os.makedirs(newer_plugin_scripts, exist_ok=True)
+        with open(os.path.join(plugins_root, "plugin-newer", "plugin.json"), "w", encoding="utf-8") as f:
+            json.dump({"name": "plugin-newer", "version": "1.0.0"}, f)
+        newer_loader_path = os.path.join(newer_plugin_scripts, "pluginLoader.js")
+        with open(mod.PLUGIN_LOADER_SRC, "rb") as f:
+            base_loader_bytes = f.read()
+        with open(newer_loader_path, "wb") as f:
+            f.write(base_loader_bytes.replace(b'"2.6.4"', b'"9.9.9"', 1))
+
+        best_src, best_ver = mod.resolve_best_loader_source()
+        assert best_src == newer_loader_path, f"expected newer sibling loader, got {best_src}"
+        assert best_ver == (9, 9, 9), f"expected (9, 9, 9), got {best_ver}"
+
+        # 即便由旧版插件执行 build_patched_asar，也必须直接打包最高版 9.9.9
+        mod.build_patched_asar(asar_path, got_staged, quiet=True)
+        assert mod.get_installed_loader_version(got_staged) == (9, 9, 9)
+        os.replace(got_staged, asar_path)
+        # 装完后无论新旧插件检查，都不应再次要求升级
+        assert mod.needs_loader_upgrade(asar_path) == (False, "same_version")
 
     print("All plugin_host.py kiriu namespace & coexistence tests passed!")
 
