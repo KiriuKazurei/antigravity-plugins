@@ -194,6 +194,20 @@ class TestContextDoctorMcpApp(unittest.TestCase):
         self.assertIn("syncHostConversation", app_js)
         self.assertIn("app.config?.conversationId", main_mjs)
 
+    def test_new_model_context_limits(self):
+        for m in (
+            "Gemini Helium (XHigh)",
+            "Gemini Carbon (High)",
+            "Gemini Hydrogen (Medium)",
+            "Gemini Neon (High)",
+            "Orchestrator (Neon)",
+            "Orchestrator (Carbon)",
+            "MODEL_PLACEHOLDER_M534",
+        ):
+            self.assertEqual(cd_mcp.resolve_model_limit(m), 1000000, m)
+        self.assertEqual(cd_mcp.resolve_model_limit("Claude Opus 5.5"), 200000)
+        self.assertEqual(cd_mcp.resolve_model_limit("Claude Opus 5.5 (1M)"), 1000000)
+
 
 if __name__ == "__main__":
     unittest.main()

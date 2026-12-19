@@ -310,15 +310,15 @@
   function baseModelFamily(label) {
     if (!label || typeof label !== 'string') return '';
     return label
-      .replace(/\s*\((?:Extra\s*High|High|Medium|Low|Fast|Thinking|Preview|Experimental|Lite)\)\s*$/i, '')
-      .replace(/\s+(?:Extra\s*High|High|Medium|Low)\s*$/i, '')
+      .replace(/\s*\((?:Extra\s*High|XHigh|High|Medium|Low|Fast|Thinking|Preview|Experimental|Lite)\)\s*$/i, '')
+      .replace(/\s+(?:Extra\s*High|XHigh|High|Medium|Low)\s*$/i, '')
       .trim();
   }
 
   function inferQuotaPoolName(name) {
     const s = String(name || '');
     if (/argon/i.test(s)) return 'Gemini 4 Argon';
-    if (/gemini|neon|hydrogen|carbon/i.test(s)) return 'Gemini Models';
+    if (/gemini|neon|hydrogen|carbon|helium|orchestrator/i.test(s)) return 'Gemini Models';
     if (/claude|gpt|openai/i.test(s)) return 'Claude & GPT';
     return baseModelFamily(s) || s;
   }
@@ -326,7 +326,7 @@
   function getPoolPriority(name) {
     const s = String(name || '');
     if (/argon/i.test(s)) return 1;
-    if (/gemini|neon|hydrogen|carbon/i.test(s)) return 0;
+    if (/gemini|neon|hydrogen|carbon|helium|orchestrator/i.test(s)) return 0;
     if (/claude/i.test(s)) return 2;
     if (/gpt|openai/i.test(s)) return 3;
     return 4;
@@ -2781,7 +2781,7 @@
     gemBtn.textContent = zh ? '仅 Gemini' : 'Gemini';
     gemBtn.addEventListener('click', () => {
       state.prefs[hiddenKey] = targetList
-        .filter((it) => !/gemini|argon|neon|hydrogen|carbon/i.test(it.name))
+        .filter((it) => !/gemini|argon|neon|hydrogen|carbon|helium|orchestrator/i.test(it.name))
         .map((it) => it.id);
       savePrefs(state.prefs);
       render();
